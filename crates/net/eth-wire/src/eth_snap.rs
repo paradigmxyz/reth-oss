@@ -99,6 +99,16 @@ impl<St, N: NetworkPrimitives> EthSnapStream<St, N> {
         self.eth.set_reject_block_announcements(reject);
     }
 
+    /// Sets the local-clock activation of eth/75 wrapper messages.
+    pub const fn set_proof_wrapper_activation(&mut self, timestamp: Option<u64>) {
+        self.eth.set_proof_wrapper_activation(timestamp);
+    }
+
+    /// Whether eth/75 wrapper traffic is enabled by the current local clock.
+    pub fn proof_wrappers_enabled(&self) -> bool {
+        self.eth.proof_wrappers_enabled()
+    }
+
     /// Returns a reference to the underlying [`P2PStream`].
     #[inline]
     pub const fn inner(&self) -> &P2PStream<St> {
@@ -217,6 +227,10 @@ where
         // above it are snap: rebased to snap-relative (`0x00..`) and validated by
         // `decode_versioned`, which rejects ids that are out of range or invalid for `snap/2`.
         let Some(snap_id) = id.checked_sub(this.snap_offset) else {
+            if this.eth.should_ignore_proof_wrapper(&bytes) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending
+            }
             return Poll::Ready(Some(this.eth.decode_message(bytes).map(EthSnapMessage::Eth)))
         };
         bytes[0] = snap_id;

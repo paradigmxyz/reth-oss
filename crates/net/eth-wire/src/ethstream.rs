@@ -112,6 +112,8 @@ pub struct EthStreamInner<N> {
     /// When true, `NewBlock` (0x07) and `NewBlockHashes` (0x01) messages are rejected before RLP
     /// decoding to avoid any memory impact for non-PoW networks.
     reject_block_announcements: bool,
+    /// Mempool activation follows the local clock rather than head-block progress.
+    proof_wrapper_activation: Option<u64>,
     /// Responses the remote owes for requests encoded by [`Self::encode_message`], keyed by
     /// request id.
     ///
@@ -137,6 +139,7 @@ where
             version,
             max_message_size,
             reject_block_announcements: false,
+            proof_wrapper_activation: None,
             pending_responses: BTreeMap::new(),
             _pd: std::marker::PhantomData,
         }
@@ -152,6 +155,28 @@ where
     /// RLP decoding.
     pub const fn set_reject_block_announcements(&mut self, reject: bool) {
         self.reject_block_announcements = reject;
+    }
+
+    /// Configures the local-clock activation of the eth/75 wrapper messages.
+    pub const fn set_proof_wrapper_activation(&mut self, timestamp: Option<u64>) {
+        self.proof_wrapper_activation = timestamp;
+    }
+
+    /// Ignores even malformed wrapper messages before activation, preserving transport limits.
+    pub fn should_ignore_proof_wrapper(&self, bytes: &[u8]) -> bool {
+        bytes.len() <= self.max_message_size &&
+            self.version >= EthVersion::Eth75 &&
+            bytes.first().is_some_and(|id| (0x18..=0x1c).contains(id)) &&
+            !self.proof_wrappers_enabled()
+    }
+
+    /// Whether wrapper messages are enabled at the current Unix time.
+    pub fn proof_wrappers_enabled(&self) -> bool {
+        self.proof_wrapper_activation.is_some_and(|activation| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .is_ok_and(|elapsed| elapsed.as_secs() >= activation)
+        })
     }
 
     /// Decodes incoming bytes into an [`EthMessage`].
@@ -206,6 +231,9 @@ where
     /// Validates that Status messages are not sent after handshake, enforcing protocol rules.
     /// Requests are recorded so that [`Self::decode_message`] accepts their responses.
     pub fn encode_message(&mut self, item: EthMessage<N>) -> Result<Bytes, EthStreamError> {
+        if (0x18..=0x1c).contains(&item.message_id().to_u8()) && !self.proof_wrappers_enabled() {
+            return Err(EthStreamError::UnsupportedMessage { message_id: item.message_id().to_u8() })
+        }
         if matches!(item, EthMessage::Status(_)) {
             return Err(EthStreamError::EthHandshakeError(EthHandshakeError::StatusNotInHandshake));
         }
@@ -236,7 +264,9 @@ where
                 EthMessageID::Receipts |
                 EthMessageID::BlockAccessLists |
                 EthMessageID::Cells |
-                EthMessageID::DependencyProofs
+                EthMessageID::DependencyProofs |
+                EthMessageID::ProofWrappers |
+                EthMessageID::ProofWrapperManifests
         ) {
             return Ok(())
         }
@@ -320,6 +350,16 @@ impl<S, N: NetworkPrimitives> EthStream<S, N> {
         &mut self.inner
     }
 
+    /// Sets the local-clock activation of eth/75 wrapper messages.
+    pub const fn set_proof_wrapper_activation(&mut self, timestamp: Option<u64>) {
+        self.eth.set_proof_wrapper_activation(timestamp);
+    }
+
+    /// Whether eth/75 wrapper traffic is enabled by the current local clock.
+    pub fn proof_wrappers_enabled(&self) -> bool {
+        self.eth.proof_wrappers_enabled()
+    }
+
     /// Consumes this type and returns the wrapped stream.
     #[inline]
     pub fn into_inner(self) -> S {
@@ -361,14 +401,17 @@ where
     type Item = Result<EthMessage<N>, EthStreamError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.project();
-        let res = ready!(this.inner.poll_next(cx));
-
-        match res {
-            Some(Ok(bytes)) => Poll::Ready(Some(this.eth.decode_message(bytes))),
-            Some(Err(err)) => Poll::Ready(Some(Err(err.into()))),
-            None => Poll::Ready(None),
+        let mut this = self.project();
+        for _ in 0..16 {
+            match ready!(this.inner.as_mut().poll_next(cx)) {
+                Some(Ok(bytes)) if this.eth.should_ignore_proof_wrapper(&bytes) => {}
+                Some(Ok(bytes)) => return Poll::Ready(Some(this.eth.decode_message(bytes))),
+                Some(Err(err)) => return Poll::Ready(Some(Err(err.into()))),
+                None => return Poll::Ready(None),
+            }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -467,6 +510,12 @@ impl PendingResponse {
             }
             EthMessage::GetDependencyProofs(req) => {
                 (req.request_id, EthMessageID::DependencyProofs, req.message.0.len())
+            }
+            EthMessage::GetProofWrappers(req) => {
+                (req.request_id, EthMessageID::ProofWrappers, req.message.hashes.len())
+            }
+            EthMessage::GetProofWrapperManifests(req) => {
+                (req.request_id, EthMessageID::ProofWrapperManifests, req.message.0.len())
             }
             _ => return None,
         };
@@ -1227,6 +1276,66 @@ mod tests {
                 request_id: 7,
                 max_items: 1,
             }
+        ));
+    }
+    #[tokio::test]
+    async fn eth75_ignores_malformed_wrappers_before_activation() {
+        let mut packets = (0..20)
+            .map(|_| Ok::<_, std::io::Error>(BytesMut::from(&[0x18, 0xff][..])))
+            .collect::<Vec<_>>();
+        packets.push(Ok(BytesMut::from(&[0x02, 0xc0][..])));
+        let mut stream = EthStream::<_, EthNetworkPrimitives>::new(
+            EthVersion::Eth75,
+            futures::stream::iter(packets),
+        );
+        stream.set_proof_wrapper_activation(Some(u64::MAX));
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            EthMessage::Transactions(reth_eth_wire_types::Transactions(Vec::new()))
+        );
+        let mut eth =
+            EthStreamInner::<EthNetworkPrimitives>::with_max_message_size(EthVersion::Eth75, 2);
+        assert!(!eth.should_ignore_proof_wrapper(&[0x18, 0, 0]));
+        assert!(matches!(
+            eth.decode_message(BytesMut::from(&[0x18, 0, 0][..])),
+            Err(EthStreamError::MessageTooBig(3))
+        ));
+        eth.set_proof_wrapper_activation(Some(0));
+        assert!(!eth.should_ignore_proof_wrapper(&[0x18, 0xff]));
+        assert!(matches!(
+            eth.decode_message(BytesMut::from(&[0x18, 0xff][..])),
+            Err(EthStreamError::InvalidMessage(_))
+        ));
+    }
+
+    #[test]
+    fn eth75_response_count_is_checked_before_wrapper_decoding() {
+        use reth_eth_wire_types::{
+            EncodedProofWrapper, GetProofWrappers, ProofWrapperResponse, ProofWrappers,
+        };
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth75);
+        eth.set_proof_wrapper_activation(Some(0));
+        eth.encode_message(EthMessage::GetProofWrappers(RequestPair {
+            request_id: 7,
+            message: GetProofWrappers { compact: false, hashes: vec![B256::ZERO] },
+        }))
+        .unwrap();
+        let item = ProofWrapperResponse {
+            hash: B256::ZERO,
+            wrapper: EncodedProofWrapper::new(Bytes::from_static(&[0xc0]).into()).unwrap(),
+        };
+        let response = EthMessage::<EthNetworkPrimitives>::ProofWrappers(RequestPair {
+            request_id: 7,
+            message: ProofWrappers(vec![item; 2]),
+        });
+        let encoded = BytesMut::from(alloy_rlp::encode(ProtocolMessage::from(response)).as_slice());
+        assert!(matches!(
+            eth.decode_message(encoded),
+            Err(EthStreamError::ResponseExceedsRequest {
+                message_id: EthMessageID::ProofWrappers,
+                request_id: 7,
+                max_items: 1
+            })
         ));
     }
 }

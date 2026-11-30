@@ -49,6 +49,8 @@ impl<P: NewBlockPayload> NewBlockMessage<P> {
 /// session.
 #[derive(Debug)]
 pub enum PeerMessage<N: NetworkPrimitives = EthNetworkPrimitives> {
+    /// Proof-wrapper hashes sent to or received from eth/75 peers.
+    ProofWrapperHashes(reth_eth_wire_types::NewProofWrapperHashes),
     /// Announce new block hashes
     NewBlockHashes(NewBlockHashes),
     /// Broadcast new block.
@@ -75,6 +77,7 @@ impl<N: NetworkPrimitives> PeerMessage<N> {
     /// Returns a static string identifying the message variant for logging.
     pub const fn message_kind(&self) -> &'static str {
         match self {
+            Self::ProofWrapperHashes(_) => "NewProofWrapperHashes",
             Self::NewBlockHashes(_) => "NewBlockHashes",
             Self::NewBlock(_) => "NewBlock",
             Self::ReceivedTransaction(_) => "ReceivedTransaction",
@@ -93,6 +96,7 @@ impl<N: NetworkPrimitives> PeerMessage<N> {
         matches!(
             self,
             Self::NewBlockHashes(_) |
+                Self::ProofWrapperHashes(_) |
                 Self::NewBlock(_) |
                 Self::SendTransactions(_) |
                 Self::SendBroadcastPoolTransactions(_) |
@@ -103,6 +107,7 @@ impl<N: NetworkPrimitives> PeerMessage<N> {
     /// Returns the number of items in the message payload, if applicable.
     pub fn message_item_count(&self) -> usize {
         match self {
+            Self::ProofWrapperHashes(msg) => msg.0.len(),
             Self::NewBlockHashes(msg) => msg.len(),
             Self::ReceivedTransaction(msg) => msg.len(),
             Self::SendTransactions(msg) => msg.len(),
@@ -147,6 +152,16 @@ pub enum BlockRequest {
 /// Corresponding variant for [`PeerRequest`].
 #[derive(Debug)]
 pub enum PeerResponse<N: NetworkPrimitives = EthNetworkPrimitives> {
+    /// An eth/75 `ProofWrappers` response.
+    ProofWrappers {
+        /// Response channel.
+        response: oneshot::Receiver<RequestResult<reth_eth_wire_types::ProofWrappers>>,
+    },
+    /// An eth/75 `ProofWrapperManifests` response.
+    ProofWrapperManifests {
+        /// Response channel.
+        response: oneshot::Receiver<RequestResult<reth_eth_wire_types::ProofWrapperManifests>>,
+    },
     /// Represents a response to a request for block headers.
     BlockHeaders {
         /// The receiver channel for the response to a block headers request.
@@ -224,6 +239,14 @@ impl<N: NetworkPrimitives> PeerResponse<N> {
         }
 
         let res = match self {
+            Self::ProofWrappers { response } => match ready!(response.poll_unpin(cx)) {
+                Ok(res) => PeerResponseResult::ProofWrappers(res),
+                Err(err) => PeerResponseResult::ProofWrappers(Err(err.into())),
+            },
+            Self::ProofWrapperManifests { response } => match ready!(response.poll_unpin(cx)) {
+                Ok(res) => PeerResponseResult::ProofWrapperManifests(res),
+                Err(err) => PeerResponseResult::ProofWrapperManifests(Err(err.into())),
+            },
             Self::BlockHeaders { response } => {
                 poll_request!(response, BlockHeaders, cx)
             }
@@ -270,6 +293,10 @@ impl<N: NetworkPrimitives> PeerResponse<N> {
 /// All response variants for [`PeerResponse`]
 #[derive(Debug)]
 pub enum PeerResponseResult<N: NetworkPrimitives = EthNetworkPrimitives> {
+    /// Eth/75 `ProofWrappers` or an error.
+    ProofWrappers(RequestResult<reth_eth_wire_types::ProofWrappers>),
+    /// Eth/75 `ProofWrapperManifests` or an error.
+    ProofWrapperManifests(RequestResult<reth_eth_wire_types::ProofWrapperManifests>),
     /// Represents a result containing block headers or an error.
     BlockHeaders(RequestResult<Vec<N::BlockHeader>>),
     /// Represents a result containing block bodies or an error.
@@ -313,6 +340,18 @@ impl<N: NetworkPrimitives> PeerResponseResult<N> {
             };
         }
         match self {
+            Self::ProofWrappers(resp) => resp.map(|message| {
+                RequestMessage::Eth(EthMessage::ProofWrappers(RequestPair {
+                    request_id: id,
+                    message,
+                }))
+            }),
+            Self::ProofWrapperManifests(resp) => resp.map(|message| {
+                RequestMessage::Eth(EthMessage::ProofWrapperManifests(RequestPair {
+                    request_id: id,
+                    message,
+                }))
+            }),
             Self::BlockHeaders(resp) => {
                 to_message!(resp, BlockHeaders, id)
             }
@@ -373,6 +412,8 @@ impl<N: NetworkPrimitives> PeerResponseResult<N> {
     /// Returns the `Err` value if the result is an error.
     pub fn err(&self) -> Option<&RequestError> {
         match self {
+            Self::ProofWrappers(res) => res.as_ref().err(),
+            Self::ProofWrapperManifests(res) => res.as_ref().err(),
             Self::BlockHeaders(res) => res.as_ref().err(),
             Self::BlockBodies(res) => res.as_ref().err(),
             Self::PooledTransactions(res) => res.as_ref().err(),

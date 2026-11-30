@@ -527,6 +527,7 @@ impl NetworkArgs {
     /// Configures and returns a `TransactionsManagerConfig` based on the current settings.
     pub const fn transactions_manager_config(&self) -> TransactionsManagerConfig {
         TransactionsManagerConfig {
+            proof_wrappers: None,
             transaction_fetcher_config: TransactionFetcherConfig::new(
                 self.max_concurrent_tx_requests,
                 self.max_concurrent_tx_requests_per_peer,

@@ -23,12 +23,11 @@ use reth_evm_ethereum::{
 };
 use reth_network::{
     primitives::BasicNetworkPrimitives,
-    protocol::IntoRlpxSubProtocol,
     transactions::dependencies::{
-        DependencyAdmission, DependencyProtocolHandler, PeerDependencyProofFetcher,
+        wrappers::ProofWrapperHandle, DependencyAdmission, PeerDependencyProofFetcher,
     },
     types::EthVersion,
-    NetworkHandle, NetworkManager, NetworkProtocols, PeersInfo,
+    NetworkHandle, NetworkManager, PeersInfo,
 };
 use reth_node_api::{
     AddOnsContext, FullNodeComponents, HeaderTy, NodeAddOns, NodePrimitives,
@@ -805,6 +804,7 @@ where
         pool: Pool,
     ) -> eyre::Result<Self::Network> {
         let mut network_config = ctx.network_config()?;
+        let activation = ctx.chain_spec().fork(EthereumHardfork::Bogota).as_timestamp();
         let admission = ctx
             .chain_spec()
             .fork(EthereumHardfork::Bogota)
@@ -813,10 +813,23 @@ where
             .then(|| DependencyAdmission::new(pool.clone()));
         if admission.is_some() {
             network_config.hello_message.protocols.push(EthVersion::Eth74.into());
+            network_config.hello_message.protocols.push(EthVersion::Eth75.into());
         }
+        network_config.sessions_config.proof_wrapper_activation = activation;
+        let (wrapper_handle, wrapper_events) = ProofWrapperHandle::channel();
+        network_config.transactions_manager_config.proof_wrappers =
+            admission.as_ref().map(|_| wrapper_handle);
         let network = NetworkManager::builder(network_config).await?;
         let proof_retrieval =
             admission.is_some().then(|| PeerDependencyProofFetcher::new(network.handle()));
+        let wrapper_task = admission.zip(activation).map(|(admission, activation)| {
+            let forks = ctx
+                .chain_spec()
+                .forks_iter()
+                .filter_map(|(_, condition)| condition.as_timestamp())
+                .collect();
+            ProofWrapperHandle::task(admission, network.handle(), activation, forks, wrapper_events)
+        });
         let handle = ctx.start_network(network, pool);
         if let Some((fetcher, task)) = proof_retrieval {
             reth_provider::DependencyProofProvider::set_dependency_proof_fetcher(
@@ -831,20 +844,18 @@ where
                 },
             );
         }
-        if let Some(admission) = admission &&
+        if let Some(task) = wrapper_task &&
             !handle.tx_gossip_disabled()
         {
-            let (handler, events) = DependencyProtocolHandler::channel();
             info!(target: "reth::eip8288", profile = alloy_eips::eip8288::PROFILE,
                 "Enabled experimental dependency wrapper transport");
-            handle.add_rlpx_sub_protocol(handler.into_rlpx_sub_protocol());
             let span = tracing::Span::current();
             ctx.task_executor().spawn_critical_with_graceful_shutdown_signal(
                 "eip8288-aggregation",
                 move |shutdown| async move {
                     tokio::select! {
                         _ = shutdown => {},
-                        _ = admission.run(events).instrument(span) => {},
+                        _ = task.instrument(span) => {},
                     }
                 },
             );

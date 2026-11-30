@@ -140,6 +140,16 @@ impl Capability {
         Self::eth(EthVersion::Eth74)
     }
 
+    /// Returns the eth/75 capability.
+    pub const fn eth_75() -> Self {
+        Self::eth(EthVersion::Eth75)
+    }
+
+    /// Whether this is eth/75.
+    pub fn is_eth_v75(&self) -> bool {
+        self.name == "eth" && self.version == 75
+    }
+
     /// Whether this is eth/74.
     pub fn is_eth_v74(&self) -> bool {
         self.name == "eth" && self.version == 74
@@ -207,7 +217,9 @@ impl Capability {
             self.is_eth_v70() ||
             self.is_eth_v71() ||
             self.is_eth_v72() ||
-            self.is_eth_v73()
+            self.is_eth_v73() ||
+            self.is_eth_v74() ||
+            self.is_eth_v75()
     }
 }
 
@@ -227,7 +239,7 @@ impl From<EthVersion> for Capability {
 #[cfg(any(test, feature = "arbitrary"))]
 impl<'a> arbitrary::Arbitrary<'a> for Capability {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let version = u.int_in_range(66..=73)?; // Valid eth protocol versions are 66-73
+        let version = u.int_in_range(66..=75)?; // Valid eth protocol versions are 66-75
                                                 // Only generate valid eth protocol name for now
                                                 // since it's the only supported protocol
         Ok(Self::new_static("eth", version))
@@ -248,6 +260,7 @@ pub struct Capabilities {
     eth_72: bool,
     eth_73: bool,
     eth_74: bool,
+    eth_75: bool,
 }
 
 impl Capabilities {
@@ -263,6 +276,7 @@ impl Capabilities {
             eth_72: value.iter().any(Capability::is_eth_v72),
             eth_73: value.iter().any(Capability::is_eth_v73),
             eth_74: value.iter().any(Capability::is_eth_v74),
+            eth_75: value.iter().any(Capability::is_eth_v75),
             inner: value,
         }
     }
@@ -277,6 +291,9 @@ impl Capabilities {
     /// not to check whether a peer advertises a specific version verbatim. For exact-version
     /// checks use the `supports_eth_vXX` helpers (e.g. [`Self::supports_eth_v71`]).
     pub const fn supports_eth_at_least(&self, version: &EthVersion) -> bool {
+        if self.eth_75 {
+            return true
+        }
         match version {
             EthVersion::Eth66 => {
                 self.eth_66 ||
@@ -323,6 +340,7 @@ impl Capabilities {
             EthVersion::Eth72 => self.eth_72 || self.eth_73 || self.eth_74,
             EthVersion::Eth73 => self.eth_73 || self.eth_74,
             EthVersion::Eth74 => self.eth_74,
+            EthVersion::Eth75 => self.eth_75,
         }
     }
 
@@ -341,7 +359,8 @@ impl Capabilities {
     /// Whether the peer supports `eth` sub-protocol.
     #[inline]
     pub const fn supports_eth(&self) -> bool {
-        self.eth_73 ||
+        self.eth_75 ||
+            self.eth_73 ||
             self.eth_74 ||
             self.eth_72 ||
             self.eth_71 ||
@@ -419,6 +438,7 @@ impl Decodable for Capabilities {
             eth_72: inner.iter().any(Capability::is_eth_v72),
             eth_73: inner.iter().any(Capability::is_eth_v73),
             eth_74: inner.iter().any(Capability::is_eth_v74),
+            eth_75: inner.iter().any(Capability::is_eth_v75),
             inner,
         })
     }
@@ -479,5 +499,22 @@ mod tests {
             prop_assert_eq!(decoded, capabilities);
             prop_assert!(buf.is_empty());
         }
+    }
+    #[test]
+    fn eth75_capabilities_roundtrip_and_inherit_eth74() {
+        let capability = Capability::eth_75();
+        assert!(capability.is_eth());
+        assert!(capability.is_eth_v75());
+        let capabilities = Capabilities::new(vec![capability]);
+        for version in [EthVersion::Eth66, EthVersion::Eth74, EthVersion::Eth75] {
+            assert!(capabilities.supports_eth_at_least(&version));
+        }
+        assert_eq!(
+            alloy_rlp::decode_exact::<Capabilities>(alloy_rlp::encode(&capabilities)).unwrap(),
+            capabilities
+        );
+        assert_eq!(EthMessageID::message_count(EthVersion::Eth75), 29);
+        assert_eq!(EthVersion::try_from(75).unwrap(), EthVersion::Eth75);
+        assert_eq!(EthVersion::try_from("75").unwrap(), EthVersion::Eth75);
     }
 }

@@ -1173,12 +1173,40 @@ where
             );
             // serve at most the soft limit of hashes, partial responses are allowed
             request.0.truncate(SOFT_LIMIT_COUNT_HASHES_IN_GET_POOLED_TRANSACTIONS_REQUEST);
-            // eth/72 peers fetch blobs with `GetCells`.
-            let transactions = if peer.version.is_eth72_or_newer() {
+            // eth/72 peers fetch type-3 blobs with `GetCells`; frames join that path in eth/75.
+            let pooled = if peer.version.is_eth72_or_newer() {
                 self.pool.get_pooled_transaction_elements_without_blobs(request.0, limit)
             } else {
                 self.pool.get_pooled_transaction_elements(request.0, limit)
             };
+            let restore_frame_blobs =
+                peer.version >= EthVersion::Eth72 && peer.version < EthVersion::Eth75;
+            let mut transactions = Vec::with_capacity(pooled.len());
+            let mut bytes = 0;
+            for mut tx in pooled {
+                // Dependency envelopes are unavailable on every ordinary transaction channel.
+                if requires_dependency_wrapper(&tx) {
+                    continue
+                }
+                if restore_frame_blobs &&
+                    tx.frame_transaction()
+                        .is_some_and(|frame| !frame.blob_versioned_hashes.is_empty())
+                {
+                    let Some(full) = self.pool.get_pooled_transaction_element(*tx.tx_hash()) else {
+                        continue
+                    };
+                    tx = full.into_inner();
+                }
+                // Restoring legacy frame blobs changes the pool's blobless size accounting.
+                // Preserve the same soft limit, including its final complete-transaction overshoot.
+                if restore_frame_blobs {
+                    bytes += tx.encode_2718_len();
+                }
+                transactions.push(tx);
+                if restore_frame_blobs && limit.exceeds(bytes) {
+                    break
+                }
+            }
             trace!(target: "net::tx::propagation", sent_txs=?transactions.iter().map(|tx| tx.tx_hash()), "Sending requested transactions to peer");
 
             // we sent a response at which point we assume that the peer is aware of the
@@ -1366,10 +1394,45 @@ where
                     trace!(target: "net::tx", peer_id=format!("{peer_id:#}"), policy=?self.config.ingress_policy, "Ignoring transaction hashes from peer blocked by ingress policy");
                     return;
                 }
+                if self.peers.get(&peer_id).is_some_and(|peer| peer.version >= EthVersion::Eth75) &&
+                    let Some(worker) = &self.config.proof_wrappers &&
+                    let Some(announcement) = msg.as_eth72() &&
+                    let Some(mask) = announcement.cell_mask
+                {
+                    let hashes = announcement
+                        .hashes
+                        .iter()
+                        .zip(&announcement.types)
+                        .filter(|(_, ty)| **ty == 6)
+                        .take(128)
+                        .map(|(hash, _)| *hash)
+                        .collect::<Vec<_>>();
+                    if !hashes.is_empty() {
+                        worker.send(dependencies::wrappers::ProofWrapperEvent::Cells {
+                            peer_id,
+                            hashes,
+                            mask,
+                        });
+                    }
+                }
                 self.on_new_pooled_transaction_hashes(peer_id, msg)
             }
             NetworkTransactionEvent::GetPooledTransactions { peer_id, request, response } => {
                 self.on_get_pooled_transactions(peer_id, request, response)
+            }
+            NetworkTransactionEvent::ProofWrapper(event) => {
+                if let dependencies::wrappers::ProofWrapperEvent::Announcements { peer_id, .. } |
+                dependencies::wrappers::ProofWrapperEvent::Cells { peer_id, .. } |
+                dependencies::wrappers::ProofWrapperEvent::Transaction { peer_id, .. } = &event &&
+                    !self.accepts_incoming_from(peer_id)
+                {
+                    return
+                }
+                if let Some(worker) = &self.config.proof_wrappers {
+                    worker.send(event);
+                } else {
+                    event.unavailable();
+                }
             }
             NetworkTransactionEvent::GetTransactionsHandle(response) => {
                 let _ = response.send(Some(self.handle()));
@@ -1467,6 +1530,26 @@ where
                     "dropped blob transactions from sparse blobpool response, cell fetching not implemented"
                 );
             }
+        }
+
+        if version >= EthVersion::Eth75 {
+            transactions.retain(|tx| {
+                if tx
+                    .frame_transaction()
+                    .is_some_and(|frame| !frame.blob_versioned_hashes.is_empty())
+                {
+                    if !requires_dependency_wrapper(tx) &&
+                        let Some(worker) = &self.config.proof_wrappers
+                    {
+                        worker.send(dependencies::wrappers::ProofWrapperEvent::Transaction {
+                            peer_id,
+                            raw: tx.encoded_2718().into(),
+                        });
+                    }
+                    return false
+                }
+                true
+            });
         }
 
         // tracks the quality of the given transactions
@@ -1873,7 +1956,9 @@ impl PropagateTransaction {
             is_broadcastable_in_full,
             requires_dependency_wrapper: requires_dependency_wrapper(&transaction),
             propagation_size,
-            propagation_size_without_blobs: (!transaction.is_eip4844()).then_some(propagation_size),
+            propagation_size_without_blobs: (!transaction.is_eip4844() &&
+                transaction.blob_count().unwrap_or_default() == 0)
+                .then_some(propagation_size),
             cell_mask: None,
             transaction: LazyEncoded::new(transaction),
         }
@@ -1924,7 +2009,10 @@ impl PropagateTransaction {
 
     /// Returns whether the transaction can be announced to a peer on `version`.
     fn can_announce_to(&self, version: EthVersion) -> bool {
-        if version.is_eth72_or_newer() {
+        if version.is_eth72_or_newer() &&
+            !(self.tx_type() == alloy_consensus::constants::EIP8141_TX_TYPE_ID &&
+                version < EthVersion::Eth75)
+        {
             self.propagation_size_without_blobs.is_some()
         } else {
             can_serve_blobs(self.cell_mask)
@@ -2132,6 +2220,8 @@ enum PooledTransactionsHashesBuilder {
     Eth68(NewPooledTransactionHashes68),
     // One announcement per cell mask for eth/72 and eth/73 peers, since each carries one mask.
     Eth72(SmallVec<[NewPooledTransactionHashes72; 1]>),
+    // eth/75 extends sparse blob propagation to frame transactions.
+    Eth75(SmallVec<[NewPooledTransactionHashes72; 1]>),
 }
 
 // === impl PooledTransactionsHashesBuilder ===
@@ -2156,7 +2246,9 @@ impl PooledTransactionsHashesBuilder {
         match self {
             Self::Eth66(hashes) => hashes.is_empty(),
             Self::Eth68(hashes) => hashes.is_empty(),
-            Self::Eth72(messages) => messages.iter().all(|msg| msg.is_empty()),
+            Self::Eth72(messages) | Self::Eth75(messages) => {
+                messages.iter().all(|msg| msg.is_empty())
+            }
         }
     }
 
@@ -2189,6 +2281,7 @@ impl PooledTransactionsHashesBuilder {
         eth72_size: Option<usize>,
         cell_mask: Option<BlobCellMask>,
     ) {
+        let sparse_frames = matches!(self, Self::Eth75(_));
         match self {
             Self::Eth66(msg) if can_serve_blobs(cell_mask) => msg.push(hash),
             Self::Eth68(msg) if can_serve_blobs(cell_mask) => {
@@ -2197,12 +2290,24 @@ impl PooledTransactionsHashesBuilder {
                 msg.types.push(ty);
             }
             Self::Eth66(_) | Self::Eth68(_) => {}
-            Self::Eth72(messages) => {
-                let Some(size) = eth72_size else { return };
+            Self::Eth72(messages) | Self::Eth75(messages) => {
+                let frame_blob =
+                    ty == alloy_consensus::constants::EIP8141_TX_TYPE_ID && cell_mask.is_some();
+                let size = if frame_blob && !sparse_frames {
+                    if !can_serve_blobs(cell_mask) {
+                        return
+                    }
+                    size
+                } else {
+                    let Some(size) = eth72_size else { return };
+                    size
+                };
                 // The mask only describes blob transactions, so others join any announcement.
-                let cell_mask = (ty == EIP4844_TX_TYPE_ID).then(|| {
-                    cell_mask.map_or(NewPooledTransactionHashes72::ALL_CELLS_MASK, encode_cell_mask)
-                });
+                let cell_mask =
+                    (ty == EIP4844_TX_TYPE_ID || (sparse_frames && frame_blob)).then(|| {
+                        cell_mask
+                            .map_or(NewPooledTransactionHashes72::ALL_CELLS_MASK, encode_cell_mask)
+                    });
                 let index = messages
                     .iter()
                     .position(|msg| {
@@ -2232,6 +2337,7 @@ impl PooledTransactionsHashesBuilder {
             EthVersion::Eth72 | EthVersion::Eth73 | EthVersion::Eth74 => {
                 Self::Eth72(Default::default())
             }
+            EthVersion::Eth75 => Self::Eth75(Default::default()),
         }
     }
 
@@ -2248,6 +2354,11 @@ impl PooledTransactionsHashesBuilder {
             EthVersion::Eth72 | EthVersion::Eth73 | EthVersion::Eth74 => Self::Eth72(
                 SmallVec::from_buf([NewPooledTransactionHashes72::with_capacity(capacity)]),
             ),
+            EthVersion::Eth75 => {
+                Self::Eth75(SmallVec::from_buf([NewPooledTransactionHashes72::with_capacity(
+                    capacity,
+                )]))
+            }
         }
     }
 
@@ -2262,7 +2373,7 @@ impl PooledTransactionsHashesBuilder {
                 msg.shrink_to_fit();
                 SmallVec::from_buf([msg.into()])
             }
-            Self::Eth72(messages) => messages
+            Self::Eth72(messages) | Self::Eth75(messages) => messages
                 .into_iter()
                 .map(|mut msg| {
                     msg.shrink_to_fit();
@@ -2394,6 +2505,8 @@ enum TransactionsCommand<N: NetworkPrimitives = EthNetworkPrimitives> {
 /// All events related to transactions emitted by the network.
 #[derive(Debug)]
 pub enum NetworkTransactionEvent<N: NetworkPrimitives = EthNetworkPrimitives> {
+    /// A native eth/75 wrapper announcement or serving request.
+    ProofWrapper(dependencies::wrappers::ProofWrapperEvent),
     /// Represents the event of receiving a list of transactions from a peer.
     ///
     /// This indicates transactions that were broadcasted to us from the peer.
@@ -2481,6 +2594,7 @@ impl<N: NetworkPrimitives> InMemorySize for NetworkTransactionEvent<N> {
     // `InMemorySize` via `SignedTransaction: InMemorySize`, so no extra bound is needed.
     fn size(&self) -> usize {
         match self {
+            Self::ProofWrapper(event) => event.size(),
             Self::IncomingTransactions { peer_id, msg } => {
                 core::mem::size_of_val(peer_id) +
                     msg.0.iter().map(InMemorySize::size).sum::<usize>()
@@ -2532,7 +2646,7 @@ mod tests {
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
-        blobstore::InMemoryBlobStore,
+        blobstore::{BlobStore, InMemoryBlobStore},
         error::{Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError},
         identifier::SenderIdentifiers,
         test_utils::{
@@ -2722,8 +2836,14 @@ mod tests {
         ));
         let dependency = PropagateTransaction::new(transaction);
         let ordinary = PropagateTransaction::new(frame_transaction(false));
-        for version in [EthVersion::Eth66, EthVersion::Eth68, EthVersion::Eth72, EthVersion::Eth73]
-        {
+        for version in [
+            EthVersion::Eth66,
+            EthVersion::Eth68,
+            EthVersion::Eth72,
+            EthVersion::Eth73,
+            EthVersion::Eth74,
+            EthVersion::Eth75,
+        ] {
             let mut full = FullTransactionsBuilder::new(version);
             full.push(&dependency);
             assert!(full.is_empty());
@@ -2735,6 +2855,125 @@ mod tests {
             assert!(hashes.is_empty());
             hashes.push(&ordinary);
             assert!(!hashes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn dependency_envelopes_are_unavailable_on_every_pooled_channel() {
+        let (mut manager, _network) = new_eth_tx_manager().await;
+        manager.pool = Pool::new(
+            OkValidator::default().set_propagate_transactions(true),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            Default::default(),
+        );
+        let transaction = TransactionSigned::Eip8141(
+            TxEip8141 {
+                sender: Address::repeat_byte(1),
+                fees: alloy_eips::eip8141::TransactionFees {
+                    max_fee: U256::from(1_000_000_000_000_000_000u64),
+                    max_priority_fee_per_gas: U256::from(10),
+                },
+                frames: vec![alloy_eips::eip8141::Frame {
+                    mode: alloy_eips::eip8141::FrameMode::DependencyVerify,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .seal_slow(),
+        );
+        let hash = *transaction.tx_hash();
+        let pooled = EthPooledTransaction::new(
+            Recovered::new_unchecked(transaction, Address::repeat_byte(1)),
+            256,
+        );
+        manager.pool.add_transaction(TransactionOrigin::External, pooled).await.unwrap();
+        assert_eq!(
+            manager
+                .pool
+                .get_pooled_transaction_elements(
+                    vec![hash],
+                    GetPooledTransactionLimit::ResponseSizeSoftLimit(1 << 20)
+                )
+                .len(),
+            1
+        );
+        for version in [
+            EthVersion::Eth66,
+            EthVersion::Eth71,
+            EthVersion::Eth72,
+            EthVersion::Eth74,
+            EthVersion::Eth75,
+        ] {
+            let id = PeerId::random();
+            let (peer, _messages) = new_mock_session(id, version);
+            manager.peers.insert(id, peer);
+            let (response, receiver) = oneshot::channel();
+            manager.on_get_pooled_transactions(id, GetPooledTransactions(vec![hash]), response);
+            assert!(receiver.await.unwrap().unwrap().0.is_empty(), "{version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_blob_responses_preserve_legacy_encoding_and_byte_limit() {
+        let (mut manager, _network) = new_eth_tx_manager().await;
+        manager.pool = Pool::new(
+            OkValidator::default().set_propagate_transactions(true),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            Default::default(),
+        );
+        let mut hashes = Vec::new();
+        for nonce in 0..3 {
+            let sidecar = BlobTransactionSidecarEip7594::new(
+                vec![Blob::default()],
+                vec![Bytes48::ZERO],
+                vec![Bytes48::ZERO; CELLS_PER_EXT_BLOB],
+            );
+            let frame = TxEip8141 {
+                sender: Address::repeat_byte(1),
+                nonce,
+                fees: alloy_eips::eip8141::TransactionFees {
+                    max_fee: U256::from(1_000_000_000_000_000_000u64),
+                    max_priority_fee_per_gas: U256::from(10),
+                },
+                blob_versioned_hashes: sidecar.versioned_hashes().collect(),
+                ..Default::default()
+            };
+            let stored =
+                alloy_eips::eip7594::BlobTransactionSidecarVariant::Eip7594(sidecar.clone());
+            let tx = PooledTransactionVariant::from(
+                alloy_consensus::transaction::TxEip8141WithSidecar::new(frame, sidecar),
+            );
+            hashes.push(*tx.tx_hash());
+            // OkValidator accepts the envelope without extracting its sidecar into storage.
+            manager.pool.blob_store().insert(*tx.tx_hash(), stored.into()).unwrap();
+            let tx = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+                tx,
+                Address::repeat_byte(1),
+            ));
+            manager.pool.add_transaction(TransactionOrigin::External, tx).await.unwrap();
+        }
+        // Three elided bodies fit; one full blob crosses this limit.
+        manager
+            .config
+            .transaction_fetcher_config
+            .soft_limit_byte_size_pooled_transactions_response = 32 << 10;
+        for version in [EthVersion::Eth72, EthVersion::Eth73, EthVersion::Eth74, EthVersion::Eth75]
+        {
+            let id = PeerId::random();
+            let (peer, _messages) = new_mock_session(id, version);
+            manager.peers.insert(id, peer);
+            let (response, receiver) = oneshot::channel();
+            manager.on_get_pooled_transactions(id, GetPooledTransactions(hashes.clone()), response);
+            let returned = receiver.await.unwrap().unwrap().0;
+            assert_eq!(returned.len(), if version < EthVersion::Eth75 { 1 } else { 3 });
+            for tx in returned {
+                assert_eq!(
+                    tx.as_eip8141().unwrap().sidecar().unwrap().blobs.len(),
+                    usize::from(version < EthVersion::Eth75)
+                );
+            }
         }
     }
 

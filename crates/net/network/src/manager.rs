@@ -584,6 +584,24 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                     response,
                 })
             }
+            PeerRequest::GetProofWrappers { request, response } => {
+                self.notify_tx_manager(NetworkTransactionEvent::ProofWrapper(
+                    crate::transactions::dependencies::wrappers::ProofWrapperEvent::GetWrappers {
+                        peer_id,
+                        request,
+                        response,
+                    },
+                ));
+            }
+            PeerRequest::GetProofWrapperManifests { request, response } => {
+                self.notify_tx_manager(NetworkTransactionEvent::ProofWrapper(
+                    crate::transactions::dependencies::wrappers::ProofWrapperEvent::GetManifests {
+                        peer_id,
+                        request,
+                        response,
+                    },
+                ));
+            }
             PeerRequest::GetCells { request, response } => self
                 .delegate_eth_request(IncomingEthRequest::GetCells { peer_id, request, response }),
             PeerRequest::GetPooledTransactions { request, response } => {
@@ -659,6 +677,14 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
     /// Handles a received Message from the peer's session.
     fn on_peer_message(&mut self, peer_id: PeerId, msg: PeerMessage<N>) {
         match msg {
+            PeerMessage::ProofWrapperHashes(msg) => {
+                self.notify_tx_manager(NetworkTransactionEvent::ProofWrapper(
+                    crate::transactions::dependencies::wrappers::ProofWrapperEvent::Announcements {
+                        peer_id,
+                        msg,
+                    },
+                ));
+            }
             PeerMessage::NewBlockHashes(hashes) => {
                 self.within_pow_or_disconnect(peer_id, |this| {
                     // update peer's state, to track what blocks this peer has seen

@@ -77,6 +77,39 @@ pub struct PooledTransactions<T = PooledTransaction>(
 );
 
 impl<T: Decodable + InMemorySize> PooledTransactions<T> {
+    /// Decodes eth/75 pooled transactions, which elide blob data for frame transactions too.
+    pub fn decode_eth75_with_memory_budget(
+        buf: &mut &[u8],
+        memory_budget: usize,
+    ) -> alloy_rlp::Result<Self> {
+        decode_list_with_memory_budget_by(buf, memory_budget, |buf| {
+            if !is_eth72_pooled_transaction(buf)? {
+                return Err(alloy_rlp::Error::Custom(
+                    "expected a blobless eth/72 pooled transaction",
+                ))
+            }
+            let mut envelope = *buf;
+            let header = Header::decode(&mut envelope)?;
+            let envelope = &envelope[..header.payload_length];
+            if !header.list &&
+                envelope.first() == Some(&alloy_consensus::constants::EIP8141_TX_TYPE_ID)
+            {
+                let mut fields = Header::decode_bytes(&mut &envelope[1..], true)?;
+                let mut first = fields;
+                if Header::decode(&mut first)?.list {
+                    Header::decode_bytes(&mut fields, true)?;
+                    if !fields.starts_with(&[EIP_7594_WRAPPER_VERSION, EMPTY_LIST_CODE]) {
+                        return Err(alloy_rlp::Error::Custom(
+                            "expected a blobless eth/75 frame transaction",
+                        ))
+                    }
+                }
+            }
+            T::decode(buf)
+        })
+        .map(Self)
+    }
+
     /// Decodes the RLP list of transactions, stopping once the cumulative
     /// [`InMemorySize`] of decoded transactions exceeds `memory_budget` bytes.
     /// Any remaining transactions in the payload are skipped.
@@ -172,6 +205,43 @@ mod tests {
     use reth_chainspec::MIN_TRANSACTION_GAS;
     use reth_ethereum_primitives::{PooledTransactionVariant, Transaction, TransactionSigned};
     use std::str::FromStr;
+
+    #[test]
+    fn eth75_elides_frame_blobs_without_changing_older_decoding() {
+        let sidecar = BlobTransactionSidecarEip7594::new(
+            vec![Blob::default()],
+            vec![Bytes48::ZERO],
+            vec![Bytes48::ZERO; alloy_eips::eip7594::CELLS_PER_EXT_BLOB],
+        );
+        let frame = alloy_consensus::TxEip8141 {
+            blob_versioned_hashes: sidecar.versioned_hashes().collect(),
+            ..Default::default()
+        };
+        let full = PooledTransactionVariant::from(
+            alloy_consensus::transaction::TxEip8141WithSidecar::new(frame, sidecar),
+        );
+        let mut elided = full.clone();
+        elided.clear_eip7594_blobs();
+        let full = alloy_rlp::encode(PooledTransactions(vec![full]));
+        let elided = alloy_rlp::encode(PooledTransactions(vec![elided]));
+        assert!(PooledTransactions::<PooledTransactionVariant>::decode_eth72_with_memory_budget(
+            &mut full.as_slice(),
+            usize::MAX
+        )
+        .is_ok());
+        assert_eq!(
+            PooledTransactions::<PooledTransactionVariant>::decode_eth75_with_memory_budget(
+                &mut full.as_slice(),
+                usize::MAX
+            ),
+            Err(alloy_rlp::Error::Custom("expected a blobless eth/75 frame transaction"))
+        );
+        assert!(PooledTransactions::<PooledTransactionVariant>::decode_eth75_with_memory_budget(
+            &mut elided.as_slice(),
+            usize::MAX
+        )
+        .is_ok());
+    }
 
     #[test]
     // Test vector from: https://eips.ethereum.org/EIPS/eip-2481

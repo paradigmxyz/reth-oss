@@ -42,6 +42,7 @@ use tracing::debug;
 
 mod proofs;
 pub use proofs::PeerDependencyProofFetcher;
+pub mod wrappers;
 
 const EVENT_CAPACITY: usize = 16;
 const PEER_CAPACITY: usize = 1024;
@@ -101,55 +102,9 @@ impl<P: TransactionPool + 'static> DependencyAdmission<P> {
     /// Verifies a bounded wrapper before submitting its transactions to the ordinary pool
     /// validator.
     pub async fn submit(&self, raw: Bytes) -> Result<Vec<B256>, DependencyAdmissionError> {
-        if raw.len() > MAX_WRAPPER_BYTES {
-            return Err(ProofError::Wrapper.into())
-        }
-        let permit =
-            self.permits.clone().try_acquire_owned().map_err(|_| DependencyAdmissionError::Busy)?;
-        let pool = self.pool.clone();
-        let verified = self.verified.clone();
-        let span = tracing::Span::current();
-        let (transactions, evidence) = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let _entered = span.enter();
-            let id = keccak256(&raw);
-            let mut wrapper = decode_wrapper(&raw)?;
-            if let Some(evidence) = verified.lock().get(&id).cloned() {
-                wrapper.evidence = evidence;
-            }
-            let mut transactions = Vec::with_capacity(wrapper.transactions.len());
-            let mut hashes = BTreeSet::new();
-            for raw in wrapper.transactions {
-                let mut transaction = if raw.len() == 32 {
-                    pool.get(&B256::from_slice(&raw))
-                        .ok_or(DependencyAdmissionError::MissingTransaction)?
-                        .transaction
-                        .clone()
-                } else {
-                    P::Transaction::recover_raw_transaction(&raw)
-                        .map_err(|_| DependencyAdmissionError::Transaction)?
-                };
-                if transaction.consensus_ref().frame_transaction().is_none() ||
-                    !hashes.insert(*transaction.hash())
-                {
-                    return Err(DependencyAdmissionError::Transaction)
-                }
-                transaction.set_dependency_evidence(wrapper.evidence.clone())?;
-                transactions.push(transaction);
-            }
-            let dependencies = TxEip8141::collect_signature_dependencies(
-                transactions.iter().map(|tx| tx.consensus_ref().into_inner()),
-            )
-            .map_err(ProofError::from)?;
-            if dependencies != wrapper.evidence.dependencies() {
-                return Err(ProofError::Coverage.into())
-            }
-            wrapper.evidence.verify()?;
-            verified.lock().insert(id, wrapper.evidence.clone());
-            Ok::<_, DependencyAdmissionError>((transactions, wrapper.evidence))
-        })
-        .await??;
-
+        let id = keccak256(&raw);
+        let (transactions, evidence) = self.verify(raw).await?;
+        self.verified.lock().insert(id, evidence.clone());
         // All witnesses and coverage are checked before any transaction is submitted. Pool
         // state can still change between submissions; wrapper admission is not an atomic batch.
         let mut hashes = Vec::with_capacity(transactions.len());
@@ -164,6 +119,53 @@ impl<P: TransactionPool + 'static> DependencyAdmission<P> {
             self.pool.set_dependency_aggregate(Some(evidence));
         }
         Ok(hashes)
+    }
+
+    // Verification has no pool or cache writes: dropping this future cannot later admit data.
+    async fn verify(
+        &self,
+        raw: Bytes,
+    ) -> Result<(Vec<P::Transaction>, Arc<DependencyEvidence>), DependencyAdmissionError> {
+        if raw.len() > MAX_WRAPPER_BYTES {
+            return Err(ProofError::Wrapper.into())
+        }
+        let permit =
+            self.permits.clone().try_acquire_owned().map_err(|_| DependencyAdmissionError::Busy)?;
+        let verified = self.verified.clone();
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _entered = span.enter();
+            let id = keccak256(&raw);
+            let mut wrapper = decode_wrapper(&raw)?;
+            if let Some(evidence) = verified.lock().get(&id).cloned() {
+                wrapper.evidence = evidence;
+            }
+            let mut transactions = Vec::with_capacity(wrapper.transactions.len());
+            let mut previous = None;
+            for raw in wrapper.transactions {
+                let mut transaction = P::Transaction::recover_raw_transaction(&raw)
+                    .map_err(|_| DependencyAdmissionError::Transaction)?;
+                if transaction.consensus_ref().frame_transaction().is_none() ||
+                    previous.is_some_and(|hash| hash >= *transaction.hash())
+                {
+                    return Err(DependencyAdmissionError::Transaction)
+                }
+                previous = Some(*transaction.hash());
+                transaction.set_dependency_evidence(wrapper.evidence.clone())?;
+                transactions.push(transaction);
+            }
+            let dependencies = TxEip8141::collect_signature_dependencies(
+                transactions.iter().map(|tx| tx.consensus_ref().into_inner()),
+            )
+            .map_err(ProofError::from)?;
+            if dependencies != wrapper.evidence.dependencies() {
+                return Err(ProofError::Coverage.into())
+            }
+            wrapper.evidence.verify()?;
+            Ok::<_, DependencyAdmissionError>((transactions, wrapper.evidence))
+        })
+        .await?
     }
 }
 
@@ -303,6 +305,7 @@ struct Peer {
     needs_full: bool,
 }
 
+#[derive(Clone)]
 struct Snapshot {
     transactions: Vec<(B256, Bytes)>,
     hashes: Arc<B256Set>,
@@ -310,17 +313,7 @@ struct Snapshot {
 }
 
 fn announce(peer: &mut Peer, snapshot: &Snapshot) {
-    let transactions = snapshot
-        .transactions
-        .iter()
-        .map(|(hash, raw)| {
-            if !peer.needs_full && peer.known.contains(hash) {
-                Bytes::copy_from_slice(hash.as_slice())
-            } else {
-                raw.clone()
-            }
-        })
-        .collect();
+    let transactions = snapshot.transactions.iter().map(|(_, raw)| raw.clone()).collect();
     let wrapper = DependencyWrapper { transactions, evidence: snapshot.evidence.clone() };
     let Ok(raw) = encode_wrapper(&wrapper) else { return };
     let mut message = BytesMut::with_capacity(raw.len() + 1);
@@ -558,7 +551,7 @@ mod tests {
 
     #[derive(RlpEncodable)]
     struct WireContent<T> {
-        dependencies: Vec<SignatureDependency>,
+        dependencies: Vec<Bytes>,
         witnesses: T,
     }
 
@@ -577,13 +570,16 @@ mod tests {
             MAX_LEANSIG_DEPS_PER_WRAPPER + 1,
         ] {
             let dependencies = dependencies(count);
-            let transactions = vec![Bytes::from(vec![1; 32])];
+            let transactions = vec![Bytes::from(vec![1; 33])];
             let proof = Bytes::from_static(&[1]);
             let direct = alloy_rlp::encode(WireWrapper {
                 transactions: transactions.clone(),
                 mode: 0,
                 content: WireContent {
-                    dependencies: dependencies.clone(),
+                    dependencies: dependencies
+                        .iter()
+                        .map(|dep| Bytes::copy_from_slice(&(*dep).encode()))
+                        .collect(),
                     witnesses: vec![Bytes::from(vec![0; lean_vm::lean_sphincs::SIG_SIZE]); count],
                 },
             });
@@ -591,7 +587,10 @@ mod tests {
                 transactions: transactions.clone(),
                 mode: 1,
                 content: WireContent {
-                    dependencies: dependencies.clone(),
+                    dependencies: dependencies
+                        .iter()
+                        .map(|dep| Bytes::copy_from_slice(&(*dep).encode()))
+                        .collect(),
                     witnesses: proof.clone(),
                 },
             });
@@ -625,7 +624,10 @@ mod tests {
             transactions: vec![Bytes::copy_from_slice(B256::repeat_byte(1).as_slice())],
             mode: 1,
             content: WireContent {
-                dependencies: dependencies(MAX_LEANSIG_DEPS_PER_WRAPPER + 1),
+                dependencies: dependencies(MAX_LEANSIG_DEPS_PER_WRAPPER + 1)
+                    .iter()
+                    .map(|dep| Bytes::copy_from_slice(&(*dep).encode()))
+                    .collect(),
                 witnesses: Bytes::from_static(&[1]),
             },
         };
@@ -659,13 +661,15 @@ mod tests {
     }
 
     #[test]
-    fn announcements_recover_full_transactions_and_respect_backpressure() {
+    fn announcements_send_complete_transactions_and_respect_backpressure() {
         let hash = B256::repeat_byte(1);
         let raw = Bytes::from(vec![2; 33]);
         let snapshot = Snapshot {
             transactions: vec![(hash, raw.clone())],
             hashes: Arc::new(std::iter::once(hash).collect()),
-            evidence: Arc::new(DependencyEvidence::aggregate(vec![], Bytes::new()).unwrap()),
+            evidence: Arc::new(
+                DependencyEvidence::aggregate(dependencies(1), Bytes::from_static(&[1])).unwrap(),
+            ),
         };
         let (outgoing, mut incoming) = mpsc::channel(1);
         outgoing.try_send(BytesMut::new()).unwrap();
@@ -683,7 +687,7 @@ mod tests {
         let hashes = incoming.try_recv().unwrap();
         assert_eq!(
             DependencyWrapper::decode(&hashes[1..]).unwrap().transactions,
-            vec![Bytes::copy_from_slice(hash.as_slice())]
+            vec![raw.clone()]
         );
         peer.needs_full = true;
         announce(&mut peer, &snapshot);

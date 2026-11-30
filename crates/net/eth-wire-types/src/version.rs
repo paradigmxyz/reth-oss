@@ -47,6 +47,8 @@ pub enum EthVersion {
     Eth73 = 73,
     /// Dependency proof exchange (EIP-8512).
     Eth74 = 74,
+    /// Proof-wrapper propagation ([EIP-8437](https://eips.ethereum.org/EIPS/eip-8437)).
+    Eth75 = 75,
 }
 
 impl EthVersion {
@@ -82,7 +84,8 @@ impl EthVersion {
                 Self::Eth71 |
                 Self::Eth72 |
                 Self::Eth73 |
-                Self::Eth74
+                Self::Eth74 |
+                Self::Eth75
         )
     }
 
@@ -116,11 +119,22 @@ impl EthVersion {
         matches!(self, Self::Eth74)
     }
 
+    /// Returns true if the version is eth/75.
+    pub const fn is_eth75(&self) -> bool {
+        matches!(self, Self::Eth75)
+    }
+
     /// Returns true if the version is eth/69 or newer.
     pub const fn is_eth69_or_newer(&self) -> bool {
         matches!(
             self,
-            Self::Eth69 | Self::Eth70 | Self::Eth71 | Self::Eth72 | Self::Eth73 | Self::Eth74
+            Self::Eth69 |
+                Self::Eth70 |
+                Self::Eth71 |
+                Self::Eth72 |
+                Self::Eth73 |
+                Self::Eth74 |
+                Self::Eth75
         )
     }
 
@@ -130,7 +144,7 @@ impl EthVersion {
     }
 }
 
-/// RLP encodes `EthVersion` as a single byte (66-74).
+/// RLP encodes `EthVersion` as a single byte (66-75).
 impl Encodable for EthVersion {
     fn encode(&self, out: &mut dyn BufMut) {
         (*self as u8).encode(out)
@@ -142,7 +156,7 @@ impl Encodable for EthVersion {
 }
 
 /// RLP decodes a single byte into `EthVersion`.
-/// Returns error if byte is not a valid version (66-74).
+/// Returns error if byte is not a valid version (66-75).
 impl Decodable for EthVersion {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let version = u8::decode(buf)?;
@@ -174,6 +188,7 @@ impl TryFrom<&str> for EthVersion {
             "72" => Ok(Self::Eth72),
             "73" => Ok(Self::Eth73),
             "74" => Ok(Self::Eth74),
+            "75" => Ok(Self::Eth75),
             _ => Err(ParseVersionError(s.to_string())),
         }
     }
@@ -203,6 +218,7 @@ impl TryFrom<u8> for EthVersion {
             72 => Ok(Self::Eth72),
             73 => Ok(Self::Eth73),
             74 => Ok(Self::Eth74),
+            75 => Ok(Self::Eth75),
             _ => Err(ParseVersionError(u.to_string())),
         }
     }
@@ -237,6 +253,7 @@ impl From<EthVersion> for &'static str {
             EthVersion::Eth72 => "72",
             EthVersion::Eth73 => "73",
             EthVersion::Eth74 => "74",
+            EthVersion::Eth75 => "75",
         }
     }
 }

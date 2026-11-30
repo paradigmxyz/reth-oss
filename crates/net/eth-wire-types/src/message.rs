@@ -1,4 +1,4 @@
-//! Implements Ethereum wire protocol for versions 66 through 74.
+//! Implements Ethereum wire protocol for versions 66 through 75.
 //! Defines structs/enums for messages, request-response pairs, and broadcasts.
 //! Handles compatibility with [`EthVersion`].
 //!
@@ -15,8 +15,9 @@ use super::{
 use crate::{
     status::StatusMessage, BlockRangeUpdate, BroadcastPoolTransactions, CellMasks, Cells,
     DependencyProofs, EthNetworkPrimitives, EthVersion, GetCells, GetDependencyProofs,
-    NetworkPrimitives, NewPooledTransactionHashes72, RawCapabilityMessage, Receipts69, Receipts70,
-    SharedTransactions,
+    GetProofWrapperManifests, GetProofWrappers, NetworkPrimitives, NewPooledTransactionHashes72,
+    NewProofWrapperHashes, ProofWrapperManifests, ProofWrappers, RawCapabilityMessage, Receipts69,
+    Receipts70, SharedTransactions,
 };
 use alloc::{boxed::Box, string::String, sync::Arc};
 use alloy_primitives::{
@@ -154,7 +155,9 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
             }
             EthMessageID::PooledTransactions => {
                 EthMessage::PooledTransactions(RequestPair::decode_with(buf, |buf| {
-                    if version >= EthVersion::Eth72 {
+                    if version >= EthVersion::Eth75 {
+                        PooledTransactions::decode_eth75_with_memory_budget(buf, tx_memory_budget)
+                    } else if version >= EthVersion::Eth72 {
                         PooledTransactions::decode_eth72_with_memory_budget(buf, tx_memory_budget)
                     } else {
                         PooledTransactions::decode_with_memory_budget(buf, tx_memory_budget)
@@ -228,6 +231,36 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
                 buf,
                 |request| &request.cell_mask,
             )?),
+            EthMessageID::NewProofWrapperHashes => {
+                if version < EthVersion::Eth75 {
+                    return Err(MessageError::Invalid(version, message_type))
+                }
+                EthMessage::NewProofWrapperHashes(NewProofWrapperHashes::decode(buf)?)
+            }
+            EthMessageID::GetProofWrappers => {
+                if version < EthVersion::Eth75 {
+                    return Err(MessageError::Invalid(version, message_type))
+                }
+                EthMessage::GetProofWrappers(RequestPair::decode(buf)?)
+            }
+            EthMessageID::ProofWrappers => {
+                if version < EthVersion::Eth75 {
+                    return Err(MessageError::Invalid(version, message_type))
+                }
+                EthMessage::ProofWrappers(RequestPair::decode(buf)?)
+            }
+            EthMessageID::GetProofWrapperManifests => {
+                if version < EthVersion::Eth75 {
+                    return Err(MessageError::Invalid(version, message_type))
+                }
+                EthMessage::GetProofWrapperManifests(RequestPair::decode(buf)?)
+            }
+            EthMessageID::ProofWrapperManifests => {
+                if version < EthVersion::Eth75 {
+                    return Err(MessageError::Invalid(version, message_type))
+                }
+                EthMessage::ProofWrapperManifests(RequestPair::decode(buf)?)
+            }
             EthMessageID::GetDependencyProofs => {
                 if version < EthVersion::Eth74 {
                     return Err(MessageError::Invalid(version, message_type))
@@ -249,6 +282,9 @@ impl<N: NetworkPrimitives> ProtocolMessage<N> {
                 ))
             }
         };
+        if (0x18..=0x1c).contains(&message_type.to_u8()) && !buf.is_empty() {
+            return Err(alloy_rlp::Error::UnexpectedLength.into())
+        }
         Ok(Self { message_type, message })
     }
 }
@@ -393,6 +429,16 @@ pub enum EthMessage<N: NetworkPrimitives = EthNetworkPrimitives> {
     GetDependencyProofs(RequestPair<GetDependencyProofs>),
     /// Returns a prefix of the requested dependency proofs over eth/74.
     DependencyProofs(RequestPair<DependencyProofs>),
+    /// Eth/75 `NewProofWrapperHashes` message.
+    NewProofWrapperHashes(NewProofWrapperHashes),
+    /// Eth/75 `GetProofWrappers` message.
+    GetProofWrappers(RequestPair<GetProofWrappers>),
+    /// Eth/75 `ProofWrappers` message.
+    ProofWrappers(RequestPair<ProofWrappers>),
+    /// Eth/75 `GetProofWrapperManifests` message.
+    GetProofWrapperManifests(RequestPair<GetProofWrapperManifests>),
+    /// Eth/75 `ProofWrapperManifests` message.
+    ProofWrapperManifests(RequestPair<ProofWrapperManifests>),
     /// Represents a Receipts request-response pair.
     #[cfg_attr(
         feature = "serde",
@@ -456,6 +502,11 @@ impl<N: NetworkPrimitives> EthMessage<N> {
             Self::GetBlockAccessLists(_) => EthMessageID::GetBlockAccessLists,
             Self::GetDependencyProofs(_) => EthMessageID::GetDependencyProofs,
             Self::DependencyProofs(_) => EthMessageID::DependencyProofs,
+            Self::NewProofWrapperHashes(_) => EthMessageID::NewProofWrapperHashes,
+            Self::GetProofWrappers(_) => EthMessageID::GetProofWrappers,
+            Self::ProofWrappers(_) => EthMessageID::ProofWrappers,
+            Self::GetProofWrapperManifests(_) => EthMessageID::GetProofWrapperManifests,
+            Self::ProofWrapperManifests(_) => EthMessageID::ProofWrapperManifests,
             Self::BlockAccessLists(_) => EthMessageID::BlockAccessLists,
             Self::Cells(_) => EthMessageID::Cells,
             Self::GetCells(_) => EthMessageID::GetCells,
@@ -473,6 +524,8 @@ impl<N: NetworkPrimitives> EthMessage<N> {
                 Self::GetReceipts70(_) |
                 Self::GetBlockAccessLists(_) |
                 Self::GetDependencyProofs(_) |
+                Self::GetProofWrappers(_) |
+                Self::GetProofWrapperManifests(_) |
                 Self::GetCells(_) |
                 Self::GetPooledTransactions(_) |
                 Self::GetNodeData(_)
@@ -489,6 +542,8 @@ impl<N: NetworkPrimitives> EthMessage<N> {
                 Self::Receipts70(_) |
                 Self::BlockAccessLists(_) |
                 Self::DependencyProofs(_) |
+                Self::ProofWrappers(_) |
+                Self::ProofWrapperManifests(_) |
                 Self::BlockHeaders(_) |
                 Self::BlockBodies(_) |
                 Self::NodeData(_) |
@@ -520,6 +575,11 @@ impl<N: NetworkPrimitives> Encodable for EthMessage<N> {
             Self::GetBlockAccessLists(request) => request.encode(out),
             Self::GetDependencyProofs(request) => request.encode(out),
             Self::DependencyProofs(response) => response.encode(out),
+            Self::NewProofWrapperHashes(message) => message.encode(out),
+            Self::GetProofWrappers(message) => message.encode(out),
+            Self::ProofWrappers(message) => message.encode(out),
+            Self::GetProofWrapperManifests(message) => message.encode(out),
+            Self::ProofWrapperManifests(message) => message.encode(out),
             Self::GetCells(request) => request.encode(out),
             Self::Receipts(receipts) => receipts.encode(out),
             Self::Receipts69(receipt69) => receipt69.encode(out),
@@ -552,6 +612,11 @@ impl<N: NetworkPrimitives> Encodable for EthMessage<N> {
             Self::GetBlockAccessLists(request) => request.length(),
             Self::GetDependencyProofs(request) => request.length(),
             Self::DependencyProofs(response) => response.length(),
+            Self::NewProofWrapperHashes(message) => message.length(),
+            Self::GetProofWrappers(message) => message.length(),
+            Self::ProofWrappers(message) => message.length(),
+            Self::GetProofWrapperManifests(message) => message.length(),
+            Self::ProofWrapperManifests(message) => message.length(),
             Self::GetCells(request) => request.length(),
             Self::Receipts(receipts) => receipts.length(),
             Self::Receipts69(receipt69) => receipt69.length(),
@@ -678,6 +743,16 @@ pub enum EthMessageID {
     GetDependencyProofs = 0x16,
     /// Returns dependency proofs (eth/74).
     DependencyProofs = 0x17,
+    /// Eth/75 `NewProofWrapperHashes` message.
+    NewProofWrapperHashes = 0x18,
+    /// Eth/75 `GetProofWrappers` message.
+    GetProofWrappers = 0x19,
+    /// Eth/75 `ProofWrappers` message.
+    ProofWrappers = 0x1a,
+    /// Eth/75 `GetProofWrapperManifests` message.
+    GetProofWrapperManifests = 0x1b,
+    /// Eth/75 `ProofWrapperManifests` message.
+    ProofWrapperManifests = 0x1c,
     /// Represents unknown message types.
     Other(u8),
 }
@@ -708,13 +783,20 @@ impl EthMessageID {
             Self::Cells => 0x15,
             Self::GetDependencyProofs => 0x16,
             Self::DependencyProofs => 0x17,
+            Self::NewProofWrapperHashes => 0x18,
+            Self::GetProofWrappers => 0x19,
+            Self::ProofWrappers => 0x1a,
+            Self::GetProofWrapperManifests => 0x1b,
+            Self::ProofWrapperManifests => 0x1c,
             Self::Other(value) => *value, // Return the stored `u8`
         }
     }
 
     /// Returns the max value for the given version.
     pub const fn max(version: EthVersion) -> u8 {
-        if version.is_eth74() {
+        if version.is_eth75() {
+            Self::ProofWrapperManifests.to_u8()
+        } else if version.is_eth74() {
             Self::DependencyProofs.to_u8()
         } else if version.is_eth72_or_newer() {
             Self::Cells.to_u8()
@@ -771,6 +853,11 @@ impl Decodable for EthMessageID {
             0x15 => Self::Cells,
             0x16 => Self::GetDependencyProofs,
             0x17 => Self::DependencyProofs,
+            0x18 => Self::NewProofWrapperHashes,
+            0x19 => Self::GetProofWrappers,
+            0x1a => Self::ProofWrappers,
+            0x1b => Self::GetProofWrapperManifests,
+            0x1c => Self::ProofWrapperManifests,
             unknown => Self::Other(*unknown),
         };
         buf.advance(1);
@@ -805,6 +892,11 @@ impl TryFrom<usize> for EthMessageID {
             0x15 => Ok(Self::Cells),
             0x16 => Ok(Self::GetDependencyProofs),
             0x17 => Ok(Self::DependencyProofs),
+            0x18 => Ok(Self::NewProofWrapperHashes),
+            0x19 => Ok(Self::GetProofWrappers),
+            0x1a => Ok(Self::ProofWrappers),
+            0x1b => Ok(Self::GetProofWrapperManifests),
+            0x1c => Ok(Self::ProofWrapperManifests),
             _ => Err("Invalid message ID"),
         }
     }
