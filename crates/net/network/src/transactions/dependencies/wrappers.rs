@@ -583,6 +583,7 @@ async fn run<P: TransactionPool + 'static, N: NetworkPrimitives>(
                         }.boxed());
                     },
                     Ok(Downloaded::Verified { wrapper, transactions, evidence }) => {
+                        peer.claims.remove(&requested_hash);
                         admission.verified.lock().insert(wrapper.announcement.hash, evidence.clone());
                         held.insert(wrapper.announcement.hash, wrapper.clone());
                         if let Ok(fields) = wrapper.body.inspect() {
@@ -629,7 +630,10 @@ async fn run<P: TransactionPool + 'static, N: NetworkPrimitives>(
                         }.boxed());
                     },
                     Err(DownloadError::Malformed) => { network.disconnect_peer(id); peer.cancellation.cancel(); },
-                    Err(DownloadError::Invalid(error)) => { debug!(target: "net::eth", %id, %error, "Invalid dependency evidence"); },
+                    Err(DownloadError::Invalid(error)) => {
+                        peer.claims.remove(&requested_hash);
+                        debug!(target: "net::eth", %id, %error, "Invalid dependency evidence");
+                    },
                     Err(DownloadError::Unavailable) => {},
                     Err(DownloadError::TimedOut) => { standing.insert(id, Instant::now() + Duration::from_secs(5)); },
                 }
@@ -722,7 +726,7 @@ async fn run<P: TransactionPool + 'static, N: NetworkPrimitives>(
                     if peer.pending.is_some() || peer.cancellation.is_cancelled() || standing.peek(id).is_some_and(|deadline| *deadline > Instant::now()) { continue }
                     let offer = peer.claims.values().find(|claim| !inflight.contains_key(&claim.hash) && !held.contains(&claim.hash) && !held.iter().any(|(_, wrapper)| wrapper.announcement.dependencies_hash == claim.dependencies_hash && wrapper.announcement.transactions_hash == claim.transactions_hash && wrapper.blobs.iter().all(|hash| admission.pool.get(hash).is_some()))).cloned();
                     let Some(claim) = offer else { continue };
-                    peer.claims.remove(&claim.hash);
+                    // Retain offers across empty replies, full queues and local verifier backpressure.
                     let (response, receiver) = oneshot::channel();
                     let request = GetProofWrappers { compact: false, hashes: vec![claim.hash] };
                     if peer.sender.try_send(PeerRequest::GetProofWrappers { request, response }).is_err() { continue }
@@ -988,7 +992,7 @@ mod tests {
         EthPooledTransaction, Pool,
     };
     use test_case::test_case;
-    use tokio_stream::wrappers::UnboundedReceiverStream;
+    use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 
     fn wrapper(blob: bool) -> (HeldWrapper, Arc<DependencyEvidence>) {
         let seed = [7; lean_vm::lean_sphincs::SECRET_KEY_LEN];
@@ -1441,6 +1445,104 @@ mod tests {
         };
         response.send(Ok(ProofWrappers::default())).unwrap();
         assert!(!first_messages.is_closed());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    #[test_case(false, false; "empty_response")]
+    #[test_case(true, false; "full_session_queue")]
+    #[test_case(false, true; "busy_verifier")]
+    #[tokio::test]
+    async fn transient_failures_retain_the_only_offer(full_queue: bool, busy_verifier: bool) {
+        let peer = PeerConfig::default().launch().await.unwrap();
+        let mut admission =
+            DependencyAdmission::new(reth_transaction_pool::test_utils::testing_pool());
+        admission.permits = Arc::new(tokio::sync::Semaphore::new(usize::from(!busy_verifier)));
+        let (events, incoming) = mpsc::channel(1);
+        let (sender, requests) = mpsc::channel(4);
+        let (event, mut messages) = session(1);
+        if full_queue {
+            let NetworkEvent::ActivePeerSession { messages, .. } = &event else {
+                panic!("active session")
+            };
+            for _ in 0..2 {
+                let (response, _) = oneshot::channel();
+                messages
+                    .try_send(PeerRequest::GetDependencyProofs {
+                        request: Default::default(),
+                        response,
+                    })
+                    .unwrap();
+            }
+        }
+        let (wrapper, _) = wrapper(false);
+        tokio::time::pause();
+        events.send(event).await.unwrap();
+        let task = tokio::spawn(run(
+            admission,
+            peer.handle(),
+            ReceiverStream::new(incoming),
+            requests,
+            0,
+            vec![0],
+        ));
+        // Process the session before sending its sole announcement on the other channel.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while events.capacity() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        sender
+            .send(ProofWrapperEvent::Announcements {
+                peer_id: PeerId::repeat_byte(1),
+                msg: NewProofWrapperHashes(vec![wrapper.announcement()]),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sender.capacity() != 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if full_queue {
+            tokio::time::advance(GLOBAL_VERIFY_INTERVAL).await;
+            tokio::task::yield_now().await;
+            for _ in 0..2 {
+                assert!(matches!(
+                    messages.try_recv().unwrap(),
+                    PeerRequest::GetDependencyProofs { .. }
+                ));
+            }
+        } else {
+            let first = tokio::time::timeout(Duration::from_secs(5), messages.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let PeerRequest::GetProofWrappers { response, .. } = first else {
+                panic!("wrapper request")
+            };
+            let reply = if busy_verifier {
+                ProofWrappers(vec![ProofWrapperResponse {
+                    hash: wrapper.announcement.hash,
+                    wrapper: wrapper.body.clone(),
+                }])
+            } else {
+                ProofWrappers::default()
+            };
+            response.send(Ok(reply)).unwrap();
+        }
+        let retry =
+            tokio::time::timeout(Duration::from_secs(5), messages.recv()).await.unwrap().unwrap();
+        let PeerRequest::GetProofWrappers { request, response } = retry else {
+            panic!("wrapper retry")
+        };
+        assert_eq!(request.hashes, [wrapper.announcement.hash]);
+        response.send(Ok(ProofWrappers::default())).unwrap();
+        assert!(!messages.is_closed());
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
     }

@@ -819,6 +819,7 @@ where
         let (wrapper_handle, wrapper_events) = ProofWrapperHandle::channel();
         network_config.transactions_manager_config.proof_wrappers =
             admission.as_ref().map(|_| wrapper_handle);
+        let transactions_config = std::mem::take(&mut network_config.transactions_manager_config);
         let network = NetworkManager::builder(network_config).await?;
         let proof_retrieval =
             admission.is_some().then(|| PeerDependencyProofFetcher::new(network.handle()));
@@ -830,7 +831,12 @@ where
                 .collect();
             ProofWrapperHandle::task(admission, network.handle(), activation, forks, wrapper_events)
         });
-        let handle = ctx.start_network(network, pool);
+        let handle = ctx.start_network_with(
+            network,
+            pool,
+            transactions_config,
+            ctx.config().network.tx_propagation_policy,
+        );
         if let Some((fetcher, task)) = proof_retrieval {
             reth_provider::DependencyProofProvider::set_dependency_proof_fetcher(
                 ctx.provider(),
