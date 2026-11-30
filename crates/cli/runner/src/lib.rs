@@ -216,7 +216,8 @@ impl CliRunner {
             .handle()
             .block_on(run_until_ctrl_c(async move { fut.await.expect("Failed to join task") }))?;
 
-        runtime_shutdown(self.runtime, false);
+        // Complete database teardown before process exit runs native library destructors.
+        runtime_shutdown(self.runtime, true);
 
         Ok(())
     }
