@@ -749,17 +749,17 @@ mod tests {
             }
             let block = SealedBlock::seal_slow(Block { header, body: body.clone() });
             let assert_invalid_commitment = |result| {
-                if transactions_root != EMPTY_TRANSACTIONS {
-                    assert_matches!(
-                        result,
-                        Err(ConsensusError::BodyTransactionRootDiff(diff))
-                            if diff.got == EMPTY_TRANSACTIONS && diff.expected == transactions_root
-                    );
-                } else {
+                if transactions_root == EMPTY_TRANSACTIONS {
                     assert_matches!(
                         (invalid_dependencies, result),
                         (true, Err(ConsensusError::DependencyCommitmentMismatch)) |
                             (false, Err(ConsensusError::DependencyProofCommitmentMismatch))
+                    );
+                } else {
+                    assert_matches!(
+                        result,
+                        Err(ConsensusError::BodyTransactionRootDiff(diff))
+                            if diff.got == EMPTY_TRANSACTIONS && diff.expected == transactions_root
                     );
                 }
             };
