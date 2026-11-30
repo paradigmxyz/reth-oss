@@ -441,6 +441,47 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
             EthMessage::GetDependencyProofs(req) => {
                 on_request!(req, DependencyProofs, GetDependencyProofs)
             }
+            EthMessage::NewProofWrapperHashes(hashes) => {
+                self.try_emit_broadcast(PeerMessage::ProofWrapperHashes(hashes)).into()
+            }
+            EthMessage::GetProofWrappers(req) => {
+                on_request!(req, ProofWrappers, GetProofWrappers)
+            }
+            EthMessage::GetProofWrapperManifests(req) => {
+                on_request!(req, ProofWrapperManifests, GetProofWrapperManifests)
+            }
+            EthMessage::ProofWrappers(resp) => {
+                if let Some(req) = self.inflight_requests.get(&resp.request_id) &&
+                    let RequestState::Waiting(PeerRequest::GetProofWrappers { request, .. }) =
+                        &req.request &&
+                    resp.message.validate_response(&request.hashes).is_err()
+                {
+                    return OnIncomingMessageOutcome::BadMessage {
+                        error: EthStreamError::InvalidMessage(MessageError::Other(
+                            "invalid proof wrapper response order".into(),
+                        )),
+                        message: EthMessage::ProofWrappers(resp),
+                    }
+                }
+                on_response!(resp, GetProofWrappers)
+            }
+            EthMessage::ProofWrapperManifests(resp) => {
+                if let Some(req) = self.inflight_requests.get(&resp.request_id) &&
+                    let RequestState::Waiting(PeerRequest::GetProofWrapperManifests {
+                        request,
+                        ..
+                    }) = &req.request &&
+                    resp.message.validate_response(&request.0).is_err()
+                {
+                    return OnIncomingMessageOutcome::BadMessage {
+                        error: EthStreamError::InvalidMessage(MessageError::Other(
+                            "invalid proof wrapper manifest order".into(),
+                        )),
+                        message: EthMessage::ProofWrapperManifests(resp),
+                    }
+                }
+                on_response!(resp, GetProofWrapperManifests)
+            }
             EthMessage::DependencyProofs(resp) => {
                 if let Some(req) = self.inflight_requests.get(&resp.request_id) &&
                     let RequestState::Waiting(PeerRequest::GetDependencyProofs {
@@ -540,6 +581,23 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
     /// Handle an internal peer request that will be sent to the remote.
     fn on_internal_peer_request(&mut self, request: PeerRequest<N>, deadline: Instant) {
         let version = self.conn.version();
+        if matches!(
+            request,
+            PeerRequest::GetProofWrappers { .. } | PeerRequest::GetProofWrapperManifests { .. }
+        ) && !self.conn.proof_wrappers_enabled()
+        {
+            request.send_err_response(RequestError::UnsupportedCapability);
+            return
+        }
+        let valid_wrapper_request = match &request {
+            PeerRequest::GetProofWrappers { request, .. } => request.validate(),
+            PeerRequest::GetProofWrapperManifests { request, .. } => request.validate(),
+            _ => Ok(()),
+        };
+        if valid_wrapper_request.is_err() {
+            request.send_err_response(RequestError::InvalidRequest);
+            return
+        }
         if !Self::is_request_supported_for_version(&request, version) {
             debug!(
                 target: "net",
@@ -598,6 +656,11 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
     /// Handle a message received from the internal network
     fn on_internal_peer_message(&mut self, msg: PeerMessage<N>) {
         match msg {
+            PeerMessage::ProofWrapperHashes(msg) => {
+                if self.conn.version() >= EthVersion::Eth75 && self.conn.proof_wrappers_enabled() {
+                    self.queued_outgoing.push_back(EthMessage::NewProofWrapperHashes(msg).into());
+                }
+            }
             PeerMessage::NewBlockHashes(msg) => {
                 self.queued_outgoing.push_back(EthMessage::NewBlockHashes(msg).into());
             }

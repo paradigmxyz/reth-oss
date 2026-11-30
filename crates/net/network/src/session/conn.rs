@@ -136,6 +136,24 @@ impl<N: NetworkPrimitives> EthRlpxConnection<N> {
             Self::Satellite(conn) => conn.primary_mut().set_reject_block_announcements(reject),
         }
     }
+
+    /// Sets the local-clock activation of eth/75 wrapper messages on every transport.
+    pub fn set_proof_wrapper_activation(&mut self, timestamp: Option<u64>) {
+        match self {
+            Self::EthOnly(conn) => conn.set_proof_wrapper_activation(timestamp),
+            Self::EthSnap(conn) => conn.set_proof_wrapper_activation(timestamp),
+            Self::Satellite(conn) => conn.primary_mut().set_proof_wrapper_activation(timestamp),
+        }
+    }
+
+    /// Whether eth/75 wrapper traffic is enabled by the current local clock.
+    pub fn proof_wrappers_enabled(&self) -> bool {
+        match self {
+            Self::EthOnly(conn) => conn.proof_wrappers_enabled(),
+            Self::EthSnap(conn) => conn.proof_wrappers_enabled(),
+            Self::Satellite(conn) => conn.primary().proof_wrappers_enabled(),
+        }
+    }
 }
 
 impl<N: NetworkPrimitives> From<EthPeerConnection<N>> for EthRlpxConnection<N> {

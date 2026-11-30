@@ -10,7 +10,7 @@ use alloy_eips::{
     eip8288::{DependencyEvidence, DependencyWrapper, SignatureDependency, LEANSPHINCS_SCHEME},
     Decodable2718,
 };
-use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_primitives::{hex, Address, Bytes, B256, U256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use lean_vm::lean_sphincs;
@@ -533,18 +533,18 @@ async fn invalid_dependency_wrappers_never_admit_transactions() -> eyre::Result<
         forged.evidence.dependencies().to_vec(),
         vec![Bytes::from(vec![0; lean_vm::lean_sphincs::SIG_SIZE])],
     )?);
-    let missing = DependencyWrapper {
-        transactions: vec![Bytes::copy_from_slice(B256::repeat_byte(0x55).as_slice())],
-        evidence: Arc::new(DependencyEvidence::direct(vec![], vec![])?),
-    };
-    for (wrapper, expected) in [
-        (missing, "wrapper references an unknown transaction"),
-        (forged, "invalid leanSPHINCS dependency signature"),
+    // A hash-only transaction with empty evidence is malformed; the canonical encoder rejects it.
+    let hash_reference = Bytes::from_static(&hex!(
+        "e6e1a0555555555555555555555555555555555555555555555555555555555555555580c2c0c0"
+    ));
+    for (raw, expected) in [
+        (hash_reference, "invalid EIP-8288 wrapper encoding"),
+        (forged.encode()?, "invalid leanSPHINCS dependency signature"),
     ] {
         let response: serde_json::Value = reqwest::Client::new()
             .post(node.rpc_url())
             .json(&json!({"jsonrpc":"2.0", "id":1, "method":"eth_sendDependencyWrapper",
-                "params":[wrapper.encode()?]}))
+                "params":[raw]}))
             .send()
             .await?
             .json()

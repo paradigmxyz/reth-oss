@@ -26,6 +26,9 @@ use reth_network_types::peers::kind::PeerKind;
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TransactionsManagerConfig {
+    /// Bounded native eth/75 wrapper worker, when EIP-8288 is configured.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub proof_wrappers: Option<super::dependencies::wrappers::ProofWrapperHandle>,
     /// Configuration for fetching transactions.
     pub transaction_fetcher_config: TransactionFetcherConfig,
     /// Max number of seen transactions to store for each peer.
@@ -71,6 +74,7 @@ const fn default_tx_channel_memory_limit_bytes() -> usize {
 impl Default for TransactionsManagerConfig {
     fn default() -> Self {
         Self {
+            proof_wrappers: None,
             transaction_fetcher_config: TransactionFetcherConfig::default(),
             max_transactions_seen_by_peer_history: DEFAULT_MAX_COUNT_TRANSACTIONS_SEEN_BY_PEER,
             max_pending_pool_imports: DEFAULT_MAX_COUNT_PENDING_POOL_IMPORTS,

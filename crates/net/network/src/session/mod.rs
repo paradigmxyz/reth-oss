@@ -139,6 +139,8 @@ pub struct SessionManager<N: NetworkPrimitives> {
     /// When true, block announcement messages (`NewBlock`, `NewBlockHashes`) are rejected before
     /// RLP decoding on new sessions to avoid memory amplification.
     reject_block_announcements: bool,
+    /// Local-clock activation for eth/75 wrapper traffic.
+    proof_wrapper_activation: Option<u64>,
 }
 
 // === impl SessionManager ===
@@ -197,6 +199,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             p2p_max_payload_size,
             local_range_info,
             reject_block_announcements,
+            proof_wrapper_activation: config.proof_wrapper_activation,
         }
     }
 
@@ -698,6 +701,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 if self.reject_block_announcements {
                     conn.set_reject_block_announcements(true);
                 }
+                conn.set_proof_wrapper_activation(self.proof_wrapper_activation);
 
                 let session = ActiveSession {
                     next_id: 0,

@@ -31,6 +31,8 @@ const DEFAULT_SESSION_EVENT_BUFFER_SIZE: usize = DEFAULT_MAX_PEERS * 2;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct SessionsConfig {
+    /// Local-clock activation of EIP-8288 wrapper messages. `None` keeps them disabled.
+    pub proof_wrapper_activation: Option<u64>,
     /// Size of the session command buffer (per session task).
     pub session_command_buffer: usize,
     /// Size of the session event channel buffer.
@@ -55,6 +57,7 @@ pub struct SessionsConfig {
 impl Default for SessionsConfig {
     fn default() -> Self {
         Self {
+            proof_wrapper_activation: None,
             // This should be sufficient to slots for handling commands sent to the session task,
             // since the manager is the sender.
             session_command_buffer: 32,

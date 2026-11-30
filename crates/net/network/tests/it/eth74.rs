@@ -14,6 +14,7 @@ use reth_provider::{
     DependencyProofRequest, DependencyProofStore, ProviderError, ProviderResult,
 };
 use std::{sync::Arc, time::Duration};
+use test_case::test_case;
 use tokio::sync::mpsc;
 
 #[derive(Clone, Debug)]
@@ -28,8 +29,10 @@ impl DependencyProofProvider for Proofs {
     }
 }
 
+#[test_case(EthVersion::Eth74; "eth74")]
+#[test_case(EthVersion::Eth75; "eth75")]
 #[tokio::test(flavor = "multi_thread")]
-async fn eth74_sync_fetcher_and_positional_serving() {
+async fn sync_fetcher_and_positional_serving(version: EthVersion) {
     let provider = Arc::new(MockEthProvider::default());
     let proof = Bytes::from_static(b"proof served over eth/74");
     let hash = B256::repeat_byte(1);
@@ -48,8 +51,8 @@ async fn eth74_sync_fetcher_and_positional_serving() {
         );
     }
     let mut net = Testnet::from_configs([
-        PeerConfig::new(provider.clone()).with_protocols([EthVersion::Eth74]),
-        PeerConfig::new(provider.clone()).with_protocols([EthVersion::Eth74]),
+        PeerConfig::new(provider.clone()).with_protocols([version]),
+        PeerConfig::new(provider.clone()).with_protocols([version]),
     ])
     .await;
     let (fetcher, downloader) = PeerDependencyProofFetcher::new(net.peers()[0].handle());

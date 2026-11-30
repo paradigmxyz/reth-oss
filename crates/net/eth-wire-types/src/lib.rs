@@ -62,3 +62,6 @@ pub use alloy_eips::eip2718::Encodable2718;
 
 mod dependency_proofs;
 pub use dependency_proofs::*;
+
+mod proof_wrappers;
+pub use proof_wrappers::*;

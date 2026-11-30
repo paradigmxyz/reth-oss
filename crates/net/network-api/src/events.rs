@@ -194,6 +194,20 @@ pub enum DiscoveredEvent {
 /// Protocol related request messages that expect a response
 #[derive(Debug)]
 pub enum PeerRequest<N: NetworkPrimitives = EthNetworkPrimitives> {
+    /// Requests EIP-8437 `ProofWrappers` from an eth/75 peer.
+    GetProofWrappers {
+        /// Requested wrapper hashes and transport options.
+        request: reth_eth_wire_types::GetProofWrappers,
+        /// Response channel; callers must authenticate the serving peer's claims.
+        response: oneshot::Sender<RequestResult<reth_eth_wire_types::ProofWrappers>>,
+    },
+    /// Requests EIP-8437 `ProofWrapperManifests` from an eth/75 peer.
+    GetProofWrapperManifests {
+        /// Requested wrapper hashes and transport options.
+        request: reth_eth_wire_types::GetProofWrapperManifests,
+        /// Response channel; callers must authenticate the serving peer's claims.
+        response: oneshot::Sender<RequestResult<reth_eth_wire_types::ProofWrapperManifests>>,
+    },
     /// Requests block headers from the peer.
     ///
     /// The response should be sent through the channel.
@@ -324,6 +338,8 @@ impl<N: NetworkPrimitives> PeerRequest<N> {
     /// Send an error back to the receiver.
     pub fn send_err_response(self, err: RequestError) {
         let _ = match self {
+            Self::GetProofWrappers { response, .. } => response.send(Err(err)).ok(),
+            Self::GetProofWrapperManifests { response, .. } => response.send(Err(err)).ok(),
             Self::GetBlockHeaders { response, .. } => response.send(Err(err)).ok(),
             Self::GetBlockBodies { response, .. } => response.send(Err(err)).ok(),
             Self::GetPooledTransactions { response, .. } => response.send(Err(err)).ok(),
@@ -342,6 +358,9 @@ impl<N: NetworkPrimitives> PeerRequest<N> {
     #[inline]
     pub fn is_supported_by_eth_version(&self, version: EthVersion) -> bool {
         match self {
+            Self::GetProofWrappers { .. } | Self::GetProofWrapperManifests { .. } => {
+                version >= EthVersion::Eth75
+            }
             // The reply is decoded by the negotiated version, so each receipts request can only be
             // answered on the versions that produce its response type.
             Self::GetReceipts { .. } => version < EthVersion::Eth69,
@@ -364,6 +383,18 @@ impl<N: NetworkPrimitives> PeerRequest<N> {
     /// Returns the [`RequestMessage`] for this type.
     pub fn create_request_message(&self, request_id: u64) -> RequestMessage<N> {
         match self {
+            Self::GetProofWrappers { request, .. } => {
+                RequestMessage::Eth(EthMessage::GetProofWrappers(RequestPair {
+                    request_id,
+                    message: request.clone(),
+                }))
+            }
+            Self::GetProofWrapperManifests { request, .. } => {
+                RequestMessage::Eth(EthMessage::GetProofWrapperManifests(RequestPair {
+                    request_id,
+                    message: request.clone(),
+                }))
+            }
             Self::GetBlockHeaders { request, .. } => {
                 RequestMessage::Eth(EthMessage::GetBlockHeaders(RequestPair {
                     request_id,

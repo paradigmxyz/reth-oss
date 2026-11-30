@@ -101,6 +101,7 @@ async fn main() -> eyre::Result<()> {
              transaction_message = transactions_rx.recv() => {
                 let Some(transaction_message) = transaction_message else {break};
                 match transaction_message {
+                    NetworkTransactionEvent::ProofWrapper(event) => event.unavailable(),
                     NetworkTransactionEvent::IncomingTransactions { .. } => {}
                     NetworkTransactionEvent::IncomingPooledTransactionHashes { peer_id, msg } => {
                         println!("Received incoming tx hashes broadcast: {peer_id:?}, {msg:?}");
