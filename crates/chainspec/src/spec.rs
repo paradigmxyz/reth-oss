@@ -2,7 +2,7 @@ pub use alloy_eips::eip1559::BaseFeeParams;
 use alloy_evm::eth::spec::EthExecutorSpec;
 
 use crate::{
-    constants::{BOGOTA_BLOB_PARAMS, MAINNET_DEPOSIT_CONTRACT, MAINNET_PRUNE_DELETE_LIMIT},
+    constants::{MAINNET_DEPOSIT_CONTRACT, MAINNET_PRUNE_DELETE_LIMIT},
     ethereum::SEPOLIA_PARIS_TTD,
     holesky, hoodi, mainnet,
     mainnet::{MAINNET_PARIS_BLOCK, MAINNET_PARIS_TTD},
@@ -536,8 +536,6 @@ impl<H: BlockHeader> ChainSpec<H> {
     }
 
     /// Get the [`BaseFeeParams`] for the chain at the given timestamp.
-    ///
-    /// Use [`EthChainSpec::next_block_base_fee`] for the Bogota rational fee update.
     pub fn base_fee_params_at_timestamp(&self, timestamp: u64) -> BaseFeeParams {
         match self.base_fee_params {
             BaseFeeParamsKind::Constant(bf_params) => bf_params,
@@ -1264,7 +1262,7 @@ impl ChainSpecBuilder {
     }
 }
 
-/// Applies Bogota's default schedule when the genesis does not supply one.
+/// Normalizes explicit blob schedules and applies builder activation times.
 fn blob_params_from_genesis(
     genesis: &Genesis,
     hardforks: &ChainHardforks,
@@ -1283,16 +1281,7 @@ fn blob_params_from_genesis(
     // Builders may override the genesis activation times.
     config.amsterdam_time = timestamp(EthereumHardfork::Amsterdam);
     config.bogota_time = timestamp(EthereumHardfork::Bogota);
-    let mut params = config.blob_schedule_blob_params();
-    if !config.blob_schedule.contains_key("Bogota") &&
-        let Some(timestamp) = config.bogota_time &&
-        params.active_scheduled_params_at_timestamp(timestamp).is_none()
-    {
-        // Preserve active Amsterdam or BPO parameters, including a BPO at the Bogota timestamp.
-        params.scheduled.push((timestamp, BOGOTA_BLOB_PARAMS));
-        params.scheduled.sort_by_key(|(timestamp, _)| *timestamp);
-    }
-    params
+    config.blob_schedule_blob_params()
 }
 
 impl From<&Arc<ChainSpec>> for ChainSpecBuilder {
@@ -3117,66 +3106,43 @@ Post-merge hard forks (timestamp based):
     }
 
     #[test]
-    fn bogota_base_fee_activates_on_the_child_timestamp() {
+    fn bogota_base_fee_uses_eip1559() {
         let spec = ChainSpecBuilder::mainnet().with_bogota_at(15_000).build();
-        let parent = Header {
-            gas_limit: 30_000_000,
-            gas_used: 30_000_000,
-            base_fee_per_gas: Some(1_000_000_000),
-            timestamp: 14_988,
-            slot_number: Some(100),
-            ..Default::default()
-        };
-        assert_eq!(
-            spec.next_block_base_fee_with_slot(&parent, 14_999, Some(101)),
-            Some(1_125_000_000)
-        );
-        assert_eq!(
-            spec.next_block_base_fee_with_slot(&parent, 15_000, Some(101)),
-            Some(1_125_000_000)
-        );
-        let parent = Header { timestamp: 15_000, slot_number: Some(101), ..parent };
-        assert_eq!(
-            spec.next_block_base_fee_with_slot(&parent, 15_009, Some(102)),
-            Some(1_093_750_000)
-        );
-    }
-
-    #[test]
-    fn bogota_base_fee_rounding_and_floor() {
-        let spec = ChainSpecBuilder::mainnet().bogota_activated().build();
-        // Gas limit, gas used, parent fee, expected child fee. The 99-wei case distinguishes
-        // the spec's gas-target division from multiplying the full expression by time first.
         let cases = [
-            (30_000_000, 30_000_000, 1_000_000_000, 1_104_166_666),
-            (30_000_000, 0, 1_000_000_000, 895_833_334),
+            (30_000_000, 30_000_000, 1_000_000_000, 1_125_000_000),
+            (30_000_000, 0, 1_000_000_000, 875_000_000),
             (30_000_000, 15_000_000, 1_000_000_007, 1_000_000_007),
-            (20, 9, 99, 99),
-            (20, 20, 47, 51),
+            (20, 9, 99, 98),
+            (20, 20, 47, 52),
             (20, 20, 0, 1),
             (20, 20, 1, 2),
-            (20, 0, 9, 9),
+            (20, 0, 9, 8),
             (20, 0, 10, 9),
         ];
         for (gas_limit, gas_used, base_fee, expected) in cases {
-            let parent = Header {
-                gas_limit,
-                gas_used,
-                base_fee_per_gas: Some(base_fee),
-                slot_number: Some(0),
-                ..Default::default()
-            };
-            assert_eq!(
-                spec.next_block_base_fee_with_slot(&parent, 10, Some(1)),
-                Some(expected),
-                "{parent:?}"
-            );
+            for slot_number in [None, Some(100)] {
+                let parent = Header {
+                    gas_limit,
+                    gas_used,
+                    base_fee_per_gas: Some(base_fee),
+                    timestamp: 14_988,
+                    slot_number,
+                    ..Default::default()
+                };
+                for timestamp in [14_999, 15_000, 15_009, 15_012] {
+                    assert_eq!(
+                        spec.next_block_base_fee(&parent, timestamp),
+                        Some(expected),
+                        "timestamp={timestamp}, parent={parent:?}"
+                    );
+                }
+            }
         }
-        assert_eq!(spec.next_block_base_fee_with_slot(&Header::default(), 10, Some(1)), None);
+        assert_eq!(spec.next_block_base_fee(&Header::default(), 15_000), None);
     }
 
     #[test]
-    fn bogota_default_blob_schedule_from_genesis() {
+    fn bogota_preserves_genesis_blob_schedule() {
         let mut genesis: Genesis = serde_json::from_value(serde_json::json!({
             "config": {
                 "londonBlock": 0,
@@ -3193,8 +3159,8 @@ Post-merge hard forks (timestamp based):
         .unwrap();
         let spec = ChainSpec::from_genesis(genesis.clone());
         assert_eq!(spec.blob_params_at_timestamp(14_999).unwrap().max_blob_count, 21);
-        assert_eq!(spec.blob_params_at_timestamp(15_000), Some(BOGOTA_BLOB_PARAMS));
-        assert_eq!(spec.blob_params_at_timestamp(15_012), Some(BOGOTA_BLOB_PARAMS));
+        assert_eq!(spec.blob_params_at_timestamp(15_000), spec.blob_params_at_timestamp(14_999));
+        assert_eq!(spec.blob_params_at_timestamp(15_012), spec.blob_params_at_timestamp(14_999));
         let params = spec.blob_params_at_timestamp(15_000).unwrap();
         assert_eq!(
             (params.target_blob_count, params.max_blob_count, params.update_fraction),
@@ -3202,7 +3168,7 @@ Post-merge hard forks (timestamp based):
         );
         genesis.config.bogota_time = Some(0);
         let at_genesis = ChainSpec::from_genesis(genesis);
-        assert_eq!(at_genesis.blob_params_at_timestamp(0), Some(BOGOTA_BLOB_PARAMS));
+        assert_eq!(at_genesis.blob_params_at_timestamp(0), Some(params));
     }
 
     #[test]
@@ -3235,15 +3201,15 @@ Post-merge hard forks (timestamp based):
     }
 
     #[test]
-    fn bogota_builder_has_default_blob_schedule() {
+    fn bogota_builder_inherits_blob_schedule() {
         let spec = ChainSpecBuilder::mainnet().bogota_activated().build();
-        assert_eq!(spec.blob_params_at_timestamp(0), Some(BOGOTA_BLOB_PARAMS));
+        assert_eq!(spec.blob_params_at_timestamp(0), Some(BlobParams::osaka()));
         let earlier = ChainSpecBuilder::mainnet().amsterdam_activated().build();
         assert_eq!(earlier.blob_params_at_timestamp(0), Some(BlobParams::osaka()));
     }
 
     #[test]
-    fn bogota_default_blob_schedule_preserves_later_updates() {
+    fn bogota_preserves_later_blob_schedule_updates() {
         let genesis: Genesis = serde_json::from_value(serde_json::json!({
             "config": {
                 "osakaTime": 0,
@@ -3256,65 +3222,8 @@ Post-merge hard forks (timestamp based):
         }))
         .unwrap();
         let spec = ChainSpec::from_genesis(genesis);
-        assert_eq!(spec.blob_params_at_timestamp(15_000), Some(BOGOTA_BLOB_PARAMS));
+        assert_eq!(spec.blob_params_at_timestamp(15_000), Some(BlobParams::osaka()));
         assert_eq!(spec.blob_params_at_timestamp(16_000).unwrap().max_blob_count, 14);
-    }
-
-    #[test]
-    fn bogota_base_fee_tracks_slot_spacing() {
-        let spec = ChainSpecBuilder::mainnet().bogota_activated().build();
-        let denominator_overflow_gap = u64::MAX.div_ceil(96);
-        let cap_overflow_gap = u64::MAX.div_ceil(12);
-        let cases = [
-            (9, 1, 93_750_000),
-            (27, 3, 93_750_000),
-            (10, 1, 104_166_666),
-            (20, 2, 104_166_666),
-            (21, 2, 109_375_000),
-            (31, 3, 107_638_888),
-            (1, 2, 5_208_333),
-            (12, 1, 125_000_000),
-            (120, 10, 125_000_000),
-            (13, 1, 125_000_000),
-            (u64::MAX, 1, 125_000_000),
-            (u64::MAX, u64::MAX, 10_416_666),
-            (12 * denominator_overflow_gap, denominator_overflow_gap, 125_000_000),
-            (11 * cap_overflow_gap, cap_overflow_gap, 114_583_333),
-        ];
-        for (seconds, slots, delta) in cases {
-            for gas_used in [0, 30_000_000] {
-                let parent = Header {
-                    gas_limit: 30_000_000,
-                    gas_used,
-                    base_fee_per_gas: Some(1_000_000_000),
-                    slot_number: Some(0),
-                    ..Default::default()
-                };
-                let expected =
-                    if gas_used == 0 { 1_000_000_000 - delta } else { 1_000_000_000 + delta };
-                assert_eq!(
-                    spec.next_block_base_fee_with_slot(&parent, seconds, Some(slots)),
-                    Some(expected),
-                    "seconds={seconds}, slots={slots}, gas_used={gas_used}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn bogota_base_fee_requires_increasing_slots() {
-        let spec = ChainSpecBuilder::mainnet().bogota_activated().build();
-        let parent = Header {
-            gas_limit: 30_000_000,
-            base_fee_per_gas: Some(7),
-            slot_number: Some(10),
-            ..Default::default()
-        };
-        for slot in [None, Some(9), Some(10)] {
-            assert_eq!(spec.next_block_base_fee_with_slot(&parent, 9, slot), None);
-        }
-        let parent = Header { slot_number: None, ..parent };
-        assert_eq!(spec.next_block_base_fee_with_slot(&parent, 9, Some(11)), None);
     }
 
     #[test]

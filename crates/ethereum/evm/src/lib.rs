@@ -229,9 +229,7 @@ where
                 gas_limit: attributes.gas_limit,
                 slot_number: attributes.slot_number,
             },
-            self.chain_spec()
-                .next_block_base_fee_with_slot(parent, attributes.timestamp, attributes.slot_number)
-                .unwrap_or_default(),
+            self.chain_spec().next_block_base_fee(parent, attributes.timestamp).unwrap_or_default(),
             self.chain_spec(),
             self.chain_spec().chain().id(),
             self.chain_spec().blob_params_at_timestamp(attributes.timestamp),
@@ -585,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn bogota_next_evm_env_uses_child_slot_number() {
+    fn bogota_next_evm_env_uses_eip1559() {
         let config =
             EthEvmConfig::new(Arc::new(ChainSpecBuilder::mainnet().bogota_activated().build()));
         let parent = Header {
@@ -596,17 +594,19 @@ mod tests {
             slot_number: Some(10),
             ..Default::default()
         };
-        let attributes = NextBlockEnvAttributes {
-            timestamp: 127,
-            gas_limit: parent.gas_limit,
-            slot_number: Some(13),
-            suggested_fee_recipient: Default::default(),
-            prev_randao: Default::default(),
-            parent_beacon_block_root: None,
-            withdrawals: None,
-            extra_data: Default::default(),
-        };
-        let env = config.next_evm_env(&parent, &attributes).unwrap();
-        assert_eq!(env.block_env.basefee, 1_093_750_000);
+        for (timestamp, slot_number) in [(109, Some(11)), (127, Some(13))] {
+            let attributes = NextBlockEnvAttributes {
+                timestamp,
+                gas_limit: parent.gas_limit,
+                slot_number,
+                suggested_fee_recipient: Default::default(),
+                prev_randao: Default::default(),
+                parent_beacon_block_root: None,
+                withdrawals: None,
+                extra_data: Default::default(),
+            };
+            let env = config.next_evm_env(&parent, &attributes).unwrap();
+            assert_eq!(env.block_env.basefee, 1_125_000_000);
+        }
     }
 }
