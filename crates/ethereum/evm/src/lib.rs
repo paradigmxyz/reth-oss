@@ -14,7 +14,7 @@ extern crate alloc;
 use alloc::{borrow::Cow, sync::Arc};
 use alloy_consensus::{BlockHeader, Header};
 use alloy_eips::{eip4895::Withdrawal, eip7840::BlobParams, merge::SLOT_DURATION_SECS};
-use alloy_primitives::{Address, Bytes, B256};
+use alloy_primitives::{Address, Bytes, B256, U256};
 use convert::{block_env_with_blob_params, spec_id};
 use core::{any::TypeId, convert::Infallible, fmt::Debug};
 use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks, MAINNET};
@@ -326,6 +326,15 @@ impl<ChainSpec, F: EvmFactory> EthEvmConfig<ChainSpec, F> {
         if let Some(blob_params) = blob_params {
             version.max_blobs_per_tx = blob_params.max_blobs_per_tx as usize;
         }
+        // TCREATE is outside the published Bogota devnet-3 scope. An explicit experimental
+        // genesis activation keeps the baseline devnet and existing networks unchanged.
+        let tcreate_active = spec == evm2::SpecId::BOGOTA &&
+            self.chain_spec()
+                .genesis()
+                .config
+                .eip8360_time
+                .is_some_and(|activation| block.timestamp >= U256::from(activation));
+        version.features.set(evm2::EvmFeatures::EIP8360, tcreate_active);
         EthEvmEnv::new_with_version(factory.spec_id(spec), factory.block_env(block), version)
     }
 
@@ -720,5 +729,40 @@ mod tests {
 
         let evm_config = evm_config.with_jit_support();
         assert!(evm_config.jit_backend().is_none());
+    }
+}
+
+#[cfg(test)]
+mod tcreate_tests {
+    use super::*;
+    use reth_chainspec::ChainSpecBuilder;
+
+    #[test]
+    fn tcreate_activation_is_explicit_and_timestamp_gated() {
+        let mut spec = ChainSpecBuilder::mainnet().bogota_activated().build();
+        spec.genesis.config.eip8360_time = Some(10);
+        let config = EthEvmConfig::new(Arc::new(spec));
+        for timestamp in [0, 9, 10, 11] {
+            let header = Header { timestamp, ..Default::default() };
+            let env = config.evm_env(&header).unwrap();
+            assert_eq!(env.version.feature(evm2::EvmFeatures::EIP8360), timestamp >= 10);
+        }
+    }
+
+    #[test]
+    fn tcreate_does_not_activate_before_bogota_or_without_genesis_opt_in() {
+        for enabled in [false, true] {
+            let mut spec =
+                ChainSpecBuilder::mainnet().amsterdam_activated().with_bogota_at(20).build();
+            spec.genesis.config.eip8360_time = enabled.then_some(10);
+            let config = EthEvmConfig::new(Arc::new(spec));
+            for timestamp in [9, 10, 19, 20, 21] {
+                let env = config.evm_env(&Header { timestamp, ..Default::default() }).unwrap();
+                assert_eq!(
+                    env.version.feature(evm2::EvmFeatures::EIP8360),
+                    enabled && timestamp >= 20
+                );
+            }
+        }
     }
 }
