@@ -260,6 +260,16 @@ pub static DEV: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
     .into()
 });
 
+/// Experimental EIP-8360 fork marker for fork IDs and activation reporting.
+#[derive(Debug, Clone, Copy)]
+struct TCreate;
+
+impl Hardfork for TCreate {
+    fn name(&self) -> &'static str {
+        "Eip8360"
+    }
+}
+
 /// Creates a [`ChainConfig`] from the given chain, hardforks, deposit contract address, and blob
 /// schedule.
 pub fn create_chain_config(
@@ -308,6 +318,7 @@ pub fn create_chain_config(
         osaka_time: timestamp(EthereumHardfork::Osaka),
         amsterdam_time: timestamp(EthereumHardfork::Amsterdam),
         bogota_time: timestamp(EthereumHardfork::Bogota),
+        eip8360_time: hardforks.fork(TCreate).as_timestamp(),
         bpo1_time: timestamp(EthereumHardfork::Bpo1),
         bpo2_time: timestamp(EthereumHardfork::Bpo2),
         bpo3_time: timestamp(EthereumHardfork::Bpo3),
@@ -886,6 +897,14 @@ impl From<Genesis> for ChainSpec {
             (EthereumHardfork::Bpo5.boxed(), genesis.config.bpo5_time),
             (EthereumHardfork::Amsterdam.boxed(), genesis.config.amsterdam_time),
             (EthereumHardfork::Bogota.boxed(), genesis.config.bogota_time),
+            (
+                TCreate.boxed(),
+                genesis
+                    .config
+                    .eip8360_time
+                    .zip(genesis.config.bogota_time)
+                    .map(|(tcreate, bogota)| tcreate.max(bogota)),
+            ),
         ];
 
         let mut time_hardforks = time_hardfork_opts
@@ -1223,7 +1242,7 @@ impl ChainSpecBuilder {
     /// # Panics
     ///
     /// Panics if the chain or genesis is missing.
-    pub fn build(self) -> ChainSpec {
+    pub fn build(mut self) -> ChainSpec {
         let paris_block_and_final_difficulty = {
             self.hardforks.get(EthereumHardfork::Paris).and_then(|cond| {
                 if let ForkCondition::TTD { total_difficulty, activation_block_number, .. } = cond {
@@ -1234,6 +1253,13 @@ impl ChainSpecBuilder {
             })
         };
         let genesis = self.genesis.expect("The genesis is required");
+        if let Some((tcreate, bogota)) = genesis
+            .config
+            .eip8360_time
+            .zip(self.hardforks.fork(EthereumHardfork::Bogota).as_timestamp())
+        {
+            self.hardforks.insert(TCreate, ForkCondition::Timestamp(tcreate.max(bogota)));
+        }
         ChainSpec {
             chain: self.chain.expect("The chain is required"),
             genesis_header: SealedHeader::new_unhashed(make_genesis_header(
@@ -3169,5 +3195,40 @@ Post-merge hard forks (timestamp based):
         let spec = ChainSpec::from(genesis);
         assert_eq!(spec.eip8253_accounts(), &[address]);
         assert!(spec.genesis.alloc.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tcreate_tests {
+    use super::*;
+
+    #[test]
+    fn tcreate_activation_participates_in_fork_id_and_filter() {
+        let mut genesis = Genesis::default();
+        genesis.config.eip8360_time = Some(30);
+        let spec = ChainSpecBuilder::default()
+            .chain(Chain::from(8360))
+            .genesis(genesis)
+            .bogota_activated()
+            .with_bogota_at(20)
+            .build();
+        assert_eq!(spec.hardforks.fork(TCreate), ForkCondition::Timestamp(30));
+        let before = Head { number: 1, timestamp: 29, ..Default::default() };
+        let after = Head { number: 2, timestamp: 30, ..Default::default() };
+        assert_eq!(spec.fork_id(&before).next, 30);
+        assert_eq!(spec.fork_id(&after).next, 0);
+        assert_ne!(spec.fork_id(&before).hash, spec.fork_id(&after).hash);
+        assert!(spec.fork_filter(after).validate(spec.fork_id(&after)).is_ok());
+    }
+
+    #[test]
+    fn tcreate_genesis_import_waits_for_bogota() {
+        let mut genesis = Genesis::default();
+        genesis.config.bogota_time = Some(20);
+        genesis.config.eip8360_time = Some(10);
+        let spec = ChainSpec::from(genesis);
+        assert_eq!(spec.hardforks.fork(TCreate), ForkCondition::Timestamp(20));
+        let config = create_chain_config(Some(spec.chain), &spec.hardforks, None, BTreeMap::new());
+        assert_eq!(config.eip8360_time, Some(20));
     }
 }
