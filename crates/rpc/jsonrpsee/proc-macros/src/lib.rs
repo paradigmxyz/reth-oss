@@ -145,6 +145,11 @@ pub(crate) mod visitor;
 ///   processed ignoring the namespace, so add the complete name, including the namespace.
 /// - `blocking`: when set method execution will always spawn on a dedicated thread. Only usable
 ///   with non-`async` methods.
+/// - `response_future`: a non-`async`, non-blocking method that synchronously prepares its response
+///   and returns a `Send + 'static` future. Preparation can borrow input and consult the server
+///   context without copying the params into the future. Like parameter decoding, preparation runs
+///   before the call future is polled, outside middleware that acts on polling. Exclude borrowed
+///   parameter lifetimes with an explicit `use<...>` capture bound.
 ///
 /// **Method requirements:**
 ///
