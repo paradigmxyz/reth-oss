@@ -135,7 +135,7 @@ impl RpcDescription {
                 // doesn't need its own copy of them, unless an argument may borrow from them.
                 let decode_before_future = method.signature.sig.asyncness.is_some() &&
                     !method.params.iter().any(|arg| may_borrow(&arg.ty));
-                let error_ret = if decode_before_future {
+                let error_ret = if decode_before_future || method.response_future {
                     quote! { return Err(e); }
                 } else {
                     let response_payload = self.jrps_server_item(quote! { ResponsePayload });
@@ -151,7 +151,19 @@ impl RpcDescription {
 
                 check_name(&rpc_method_name, rust_method_name.span());
 
-                if decode_before_future {
+                if method.response_future {
+                    self.handle_register_result(quote! {
+                        rpc.register_async_method_raw(#rpc_method_name, |params, context| {
+                            #parsing
+                            // The method consumes borrowed params synchronously and returns an
+                            // owned future, so neither params nor their raw JSON must be copied.
+                            let future = context.as_ref().#rust_method_name(#params_seq);
+                            Ok(move || async move {
+                                #into_response::into_response(future.await)
+                            })
+                        })
+                    })
+                } else if decode_before_future {
                     self.handle_register_result(quote! {
                         rpc.register_async_method_raw(#rpc_method_name, |params, context| {
                             #parsing
