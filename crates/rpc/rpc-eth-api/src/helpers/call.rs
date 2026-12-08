@@ -344,9 +344,12 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 Ok(policy) => policy,
                 Err(reason) => return Ok(FrameSimulationResult::invalid(max_cost, None, reason)),
             };
+            // The RPC shape excludes leading proofs; the policy's boundary includes them.
             let prefix_shape = Some(
                 FrameSimulationPrefixShape::from_validation_prefix(
-                    policy.prefix_end,
+                    policy.prefix_end.saturating_sub(
+                        frame.frames.iter().take_while(|frame| frame.mode.is_proof()).count(),
+                    ),
                     policy.deploy_index,
                     policy.expiry_index,
                 )

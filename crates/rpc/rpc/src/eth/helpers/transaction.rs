@@ -128,15 +128,16 @@ mod tests {
 
     use super::*;
     use crate::eth::helpers::{signer::DevSigner, types::EthRpcConverter};
-    use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction};
+    use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction, TxEip8141};
     use alloy_eips::{
         eip2718::Encodable2718,
         eip4844::{Blob, Bytes48},
-        eip8141::{Frame, FrameAddress, FrameLimits, FrameMode},
+        eip8141::{Frame, FrameAddress, FrameLimits, FrameMode, TransactionFees, EXPIRY_VERIFIER},
     };
     use alloy_primitives::{bytes, map::AddressMap, Address, Bytes, Signature, U256};
     use alloy_rpc_types_eth::{
-        request::TransactionRequest, state::EvmOverrides, BlockOverrides, FrameRequest,
+        request::TransactionRequest, simulate::FrameSimulationPrefixShape, state::EvmOverrides,
+        BlockOverrides, FrameRequest,
     };
     use reth_chainspec::{ChainSpec, ChainSpecBuilder};
     use reth_ethereum_primitives::TransactionSigned;
@@ -1261,5 +1262,70 @@ mod tests {
             filled.tx.max_fee_per_blob_gas().is_none(),
             "max_fee_per_blob_gas should not be set for non-blob tx"
         );
+    }
+
+    #[tokio::test]
+    async fn simulate_frame_transaction_classifies_proof_prefixes() {
+        let sender = Address::repeat_byte(0x11);
+        let api = mock_frame_eth_api(Default::default());
+        let verify = |flags| Frame {
+            mode: FrameMode::Verify,
+            flags,
+            limits: FrameLimits { execution: 10_000, state: 0 },
+            ..Default::default()
+        };
+        let deploy =
+            Frame { limits: FrameLimits { execution: 10_000, state: 0 }, ..Default::default() };
+
+        for proof_count in [0, 1, 2] {
+            for expiry in [false, true] {
+                for (expected, validation) in [
+                    (FrameSimulationPrefixShape::SelfVerify, vec![verify(3)]),
+                    (FrameSimulationPrefixShape::DeploySelfVerify, vec![deploy.clone(), verify(3)]),
+                    (FrameSimulationPrefixShape::OnlyVerifyPay, vec![verify(2), verify(1)]),
+                    (
+                        FrameSimulationPrefixShape::DeployOnlyVerifyPay,
+                        vec![deploy.clone(), verify(2), verify(1)],
+                    ),
+                ] {
+                    // Invalid signatures isolate prefix classification from execution approval.
+                    let mut frames = vec![proof_frame(sender, &[0; 65]); proof_count];
+                    if expiry {
+                        frames.push(Frame {
+                            mode: FrameMode::Verify,
+                            target: EXPIRY_VERIFIER.into(),
+                            limits: FrameLimits { execution: 1_000, state: 0 },
+                            data: Bytes::copy_from_slice(&1_000u64.to_be_bytes()),
+                            ..Default::default()
+                        });
+                    }
+                    frames.extend(validation);
+                    let transaction = TxEip8141 {
+                        chain_id: 1,
+                        sender,
+                        frames,
+                        fees: TransactionFees {
+                            max_fee: U256::from(1_000_000_000_000_000_000u64),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let result = api
+                        .simulate_frame_transaction(
+                            transaction.encoded_2718().into(),
+                            Some(BlockId::latest()),
+                        )
+                        .await
+                        .unwrap();
+
+                    assert_eq!(
+                        result.prefix_shape,
+                        Some(expected),
+                        "proof_count={proof_count}, expiry={expiry}"
+                    );
+                    assert!(!result.valid);
+                }
+            }
+        }
     }
 }
