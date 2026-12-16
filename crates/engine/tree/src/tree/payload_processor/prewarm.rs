@@ -57,6 +57,9 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 use tracing::{debug, debug_span, instrument, trace, trace_span, warn, Span};
 
+/// Maximum number of already available transactions in one cache-only prewarm job.
+const MAX_PREWARM_TX_BATCH: usize = 4;
+
 /// Maximum number of consecutive rounds that execute stale prewarm results again.
 const MAX_REFRESH_ROUNDS: usize = 4;
 
@@ -215,10 +218,10 @@ where
                             ctx.metrics.seeded_transactions.increment(1);
                         }
                         let parent_span = Span::current();
-                        s.spawn(move |_| {
+                        let run_tx = move |index, tx, seeded| {
                             let _enter = trace_span!(
                                 target: "engine::tree::payload_processor::prewarm",
-                                parent: parent_span,
+                                parent: &parent_span,
                                 "prewarm_tx",
                                 i = index,
                             )
@@ -231,7 +234,26 @@ where
                                 seeded,
                                 state_root_hint_stream,
                             );
-                        });
+                        };
+                        if ctx.prewarm_results.is_none() {
+                            // Drain only ready input so the first transaction never waits for a
+                            // batch.
+                            let mut batch = Vec::with_capacity(MAX_PREWARM_TX_BATCH);
+                            batch.push((index, tx));
+                            batch.extend(pending.try_iter().take(MAX_PREWARM_TX_BATCH - 1).filter(
+                                |(index, _)| {
+                                    *index >= ctx.executed_tx_index.load(Ordering::Relaxed)
+                                },
+                            ));
+                            tx_count += batch.len() - 1;
+                            s.spawn(move |_| {
+                                for (index, tx) in batch {
+                                    run_tx(index, tx, None);
+                                }
+                            });
+                        } else {
+                            s.spawn(move |_| run_tx(index, tx, seeded));
+                        }
                     }
 
                     // Send withdrawal prefetch targets after all transactions dispatched
@@ -1053,6 +1075,8 @@ mod tests {
     use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
     use reth_evm::{execute::WithTxEnv, TxEnvFor};
     use reth_evm_ethereum::EthEvmConfig;
+    use reth_execution_cache::CachedStatus;
+    use reth_primitives_traits::Account;
     use reth_provider::test_utils::MockEthProvider;
     use reth_stages_api::{StageCheckpoint, StageId};
     use reth_storage_overlay::OverlayManager;
@@ -1535,5 +1559,114 @@ mod tests {
         for (valid, insert_error) in [(true, false), (false, false), (true, true)] {
             assert_save_cache_drops_removed_caches(CacheSlot::Empty, valid, insert_error);
         }
+    }
+
+    #[reth_concurrency::test]
+    fn ready_prewarm_batches_cover_empty_partial_and_completed_input() {
+        for (count, completed, stopped) in
+            [(0, 0, false), (1, 0, false), (11, 0, false), (11, 2, false), (11, 0, true)]
+        {
+            let saved = SavedCache::new(B256::ZERO, crate::tree::ExecutionCache::new(1_000));
+            let mut ctx = test_prewarm_context(saved.clone(), Gauge::noop());
+            let provider = MockEthProvider::default();
+            provider.enable_database_provider();
+            provider.add_header(B256::ZERO, Default::default());
+            provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(0));
+            ctx.provider = OverlayStateProviderFactory::new(
+                provider,
+                OverlayManager::default().overlay_builder(B256::ZERO),
+            );
+            ctx.executed_tx_index.store(completed, Ordering::Relaxed);
+            ctx.terminate_execution.store(stopped, Ordering::Relaxed);
+            let (pending_tx, pending_rx) = mpsc::channel();
+            for index in 0..count {
+                let tx = Recovered::new_unchecked(
+                    TransactionSigned::new_unhashed(
+                        TxLegacy {
+                            gas_limit: 21_000,
+                            to: TxKind::Call(Address::with_last_byte(
+                                128 + u8::try_from(index).unwrap(),
+                            )),
+                            ..Default::default()
+                        }
+                        .into(),
+                        Signature::test_signature(),
+                    ),
+                    Address::with_last_byte(1 + u8::try_from(index).unwrap()),
+                );
+                let tx = WithTxEnv { tx_env: ctx.evm_config.tx_env(tx.clone()), tx: Arc::new(tx) };
+                pending_tx.send((index, tx)).unwrap();
+            }
+            drop(pending_tx);
+            let (task, actions_tx) =
+                PrewarmCacheTask::new(Runtime::test(), PayloadExecutionCache::default(), ctx);
+            task.spawn_txs_prewarm(pending_rx, actions_tx, None);
+            let expected = if stopped { 0 } else { count - completed };
+            assert!(matches!(
+                task.actions_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                PrewarmTaskEvent::FinishedTxExecution { executed_transactions } if executed_transactions == expected
+            ));
+            for index in 0..count {
+                let cached = saved.cache().get_or_try_insert_account_with(
+                    Address::with_last_byte(1 + u8::try_from(index).unwrap()),
+                    || Err::<Option<Account>, ()>(()),
+                );
+                if stopped || index < completed {
+                    assert_eq!(cached, Err(()));
+                } else {
+                    assert_eq!(cached.unwrap(), CachedStatus::Cached(None));
+                }
+            }
+        }
+    }
+
+    struct PrewarmCompleted(mpsc::Sender<()>);
+
+    impl metrics::HistogramFn for PrewarmCompleted {
+        fn record(&self, _: f64) {
+            self.0.send(()).unwrap();
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn ready_prewarm_batch_does_not_wait_for_more_input() {
+        let saved = SavedCache::new(B256::ZERO, crate::tree::ExecutionCache::new(1_000));
+        let mut ctx = test_prewarm_context(saved, Gauge::noop());
+        let provider = MockEthProvider::default();
+        provider.enable_database_provider();
+        provider.add_header(B256::ZERO, Default::default());
+        provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(0));
+        ctx.provider = OverlayStateProviderFactory::new(
+            provider,
+            OverlayManager::default().overlay_builder(B256::ZERO),
+        );
+        let (done_tx, done_rx) = mpsc::channel();
+        ctx.metrics.total_runtime = Histogram::from_arc(Arc::new(PrewarmCompleted(done_tx)));
+        let tx = Recovered::new_unchecked(
+            TransactionSigned::new_unhashed(
+                TxLegacy {
+                    gas_limit: 21_000,
+                    to: TxKind::Call(Address::repeat_byte(2)),
+                    ..Default::default()
+                }
+                .into(),
+                Signature::test_signature(),
+            ),
+            Address::repeat_byte(1),
+        );
+        let tx = WithTxEnv { tx_env: ctx.evm_config.tx_env(tx.clone()), tx: Arc::new(tx) };
+        let (task, actions_tx) =
+            PrewarmCacheTask::new(Runtime::test(), PayloadExecutionCache::default(), ctx);
+        let (pending_tx, pending_rx) = mpsc::channel();
+        pending_tx.send((0, tx)).unwrap();
+        task.spawn_txs_prewarm(pending_rx, actions_tx, None);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("available work must run while its publisher stays open");
+        drop(pending_tx);
+        assert!(matches!(
+            task.actions_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            PrewarmTaskEvent::FinishedTxExecution { executed_transactions: 1 }
+        ));
     }
 }
