@@ -1,0 +1,38 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index e121757260..b2b0f0d3a0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9085,6 +9085,7 @@ dependencies = [
+  "fixed-cache",
+  "futures-util",
+  "metrics",
++ "postcard",
+  "reth-concurrency",
+  "reth-ethereum-primitives",
+  "reth-execution-errors",
+@@ -9094,7 +9095,10 @@ dependencies = [
+  "reth-storage-api",
+  "reth-storage-errors",
+  "reth-trie-common",
++ "serde",
++ "serde_json",
+  "tracing",
++ "zstd",
+ ]
+ 
+ [[package]]
+diff --git a/crates/evm/evm/Cargo.toml b/crates/evm/evm/Cargo.toml
+index edfa454dba..2db979100b 100644
+--- a/crates/evm/evm/Cargo.toml
++++ b/crates/evm/evm/Cargo.toml
+@@ -38,6 +38,10 @@ tracing = { workspace = true, optional = true }
+ fixed-cache.workspace = true
+ 
+ [dev-dependencies]
++serde = { workspace = true, features = ["derive"] }
++serde_json.workspace = true
++zstd.workspace = true
++postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+ reth-ethereum-primitives.workspace = true
+ 
+ [features]
