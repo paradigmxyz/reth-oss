@@ -32,7 +32,7 @@ use reth_provider::{
     PruneCheckpointReader, StageCheckpointReader, StorageChangeSetReader, StorageSettingsCache,
 };
 use reth_storage_overlay::OverlayStateProviderFactory;
-use reth_tasks::Runtime;
+use reth_tasks::{ForEachOrdered, Runtime};
 use reth_trie_common::bundle_state::BundleState;
 pub use reth_trie_parallel::{
     error::StateRootTaskError,
@@ -362,45 +362,50 @@ where
 
                     // Without BALs, we need to preserve the initial order of transactions.
                     // Process exponentially increasing windows to make sure that first transactions are prioritized.
+                    // Ordered delivery blocks, so keep its consumer outside the rayon pool.
                     let parent_span = Span::current();
-                    executor.cpu_pool().install(move || {
-                        let _parent = parent_span.enter();
-                        let span = debug_span!(target: "engine::tree::payload_processor", "convert_transactions").or_current();
-                        let _entered = span.enter();
-                        loop {
-                            let chunk = iter
-                                .by_ref()
-                                .take(batch_size)
-                                .collect::<Vec<_>>();
-                            if chunk.is_empty() {
-                                break;
-                            }
+                    let _parent = parent_span.enter();
+                    let span = debug_span!(target: "engine::tree::payload_processor", "convert_transactions").or_current();
+                    let _entered = span.enter();
+                    loop {
+                        let chunk = iter
+                            .by_ref()
+                            .take(batch_size)
+                            .collect::<Vec<_>>();
+                        if chunk.is_empty() {
+                            break;
+                        }
 
-                            batch_size = batch_size.saturating_mul(2);
+                        batch_size = batch_size.saturating_mul(2);
 
-                            let chunk = chunk
-                                .into_par_iter()
-                                .map(|(i, tx)| {
-                                    let idx = i + prefetch;
-                                    let _parent = span.enter();
-                                    let _span = trace_span!(target: "engine::tree::payload_processor", "convert_transaction", idx).entered();
-                                    let tx = convert.convert(tx).map(WithTxEnv::new);
-                                    (idx, tx)
-                                })
-                                .collect::<Vec<_>>();
-
-                            for (idx, tx) in chunk {
-                                let failed = tx.is_err();
+                        let mut failed = false;
+                        chunk
+                            .into_par_iter()
+                            .map(|(i, tx)| {
+                                let idx = i + prefetch;
+                                let _parent = span.enter();
+                                let _span = trace_span!(target: "engine::tree::payload_processor", "convert_transaction", idx).entered();
+                                let tx = convert.convert(tx).map(WithTxEnv::new);
+                                (idx, tx)
+                            })
+                            .for_each_ordered_in(executor.cpu_pool(), |(idx, tx)| {
+                                if failed {
+                                    return;
+                                }
+                                let conversion_failed = tx.is_err();
                                 if let (Some(prewarm_tx), Ok(tx)) = (&prewarm_tx, &tx) {
                                     let _ = prewarm_tx.send((idx, tx.clone()));
                                 }
-                                if execute_tx.send((idx, tx)).is_err() || failed {
-                                    return
+                                if execute_tx.send((idx, tx)).is_err() || conversion_failed {
+                                    failed = true;
+                                    return;
                                 }
                                 trace!(target: "engine::tree::payload_processor", idx, "yielded transaction");
-                            }
+                            });
+                        if failed {
+                            return;
                         }
-                    });
+                    }
                 }
             });
         }
@@ -823,6 +828,48 @@ mod tests {
             assert_eq!(indices, (0..count).collect::<Vec<_>>());
             assert_eq!(prewarm.unwrap().iter().count(), count);
         }
+    }
+
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    #[reth_concurrency::test]
+    fn transaction_conversion_streams_before_window_finishes() {
+        let processor = test_processor();
+        let prefetch = PayloadProcessor::<EthEvmConfig>::PARALLEL_PREFETCH_COUNT;
+        let window = PayloadProcessor::<EthEvmConfig>::FIRST_PARALLEL_TX_WINDOW_SIZE;
+        let tail = prefetch + window - 1;
+        let count = tail + 2;
+        let (started_tx, started_rx) = channel::bounded(1);
+        let (release_tx, release_rx) = channel::bounded(1);
+        let (_, receiver) = processor.spawn_tx_iterator(
+            ((0..count).collect::<Vec<_>>(), move |idx| {
+                // Hold the last transaction of the first parallel window.
+                if idx == tail {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                }
+                Ok::<_, std::io::Error>(converted_tx())
+            }),
+            count,
+            false,
+            false,
+        );
+        started_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        // The first transaction after the serial prefetch must already be available.
+        for expected in 0..=prefetch {
+            let (idx, tx) = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert_eq!(idx, expected);
+            assert!(tx.is_ok());
+        }
+        release_tx.send(()).unwrap();
+        for expected in prefetch + 1..count {
+            let (idx, tx) = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert_eq!(idx, expected);
+            assert!(tx.is_ok());
+        }
+        assert!(matches!(
+            receiver.recv_timeout(std::time::Duration::from_secs(10)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
     }
 
     #[reth_concurrency::test]
