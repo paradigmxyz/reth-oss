@@ -411,9 +411,7 @@ fn spawn_workers<Factory, J>(
     let rt = runtime.clone();
     let parent_span = tracing::Span::current();
     runtime.spawn_blocking_named(kind.task_name(), move || {
-        let next_worker_id = AtomicUsize::new(0);
-        kind.pool(&rt).broadcast(worker_count, |_| {
-            let worker_id = next_worker_id.fetch_add(1, Ordering::Relaxed);
+        let serve = |worker_id| {
             let _guard = kind.span(&parent_span, worker_id).entered();
 
             if let Err(error) = run(&worker, worker_id) {
@@ -432,7 +430,21 @@ fn spawn_workers<Factory, J>(
                 // The send fails only once the handle is dropped, when nobody waits for results.
                 let _ = worker.result_tx.send(Err(error));
             }
-        });
+        };
+        let pool = kind.pool(&rt);
+        if worker_count < pool.num_threads() {
+            // A broadcast also schedules the threads that have no worker to start.
+            pool.in_place_scope(|scope| {
+                for worker_id in 0..worker_count {
+                    scope.spawn(move |_| serve(worker_id));
+                }
+            });
+        } else {
+            let next_worker_id = AtomicUsize::new(0);
+            pool.broadcast(worker_count, |_| {
+                serve(next_worker_id.fetch_add(1, Ordering::Relaxed));
+            });
+        }
     });
 }
 
@@ -824,7 +836,7 @@ mod tests {
 
             let results = proof_worker_handle.results().clone();
             drop(proof_worker_handle);
-            // Every broadcast holds a result sender until all its workers have exited. An
+            // Each pool holds a result sender until all its workers have exited. An
             // initialization error is a message here, rather than a successful shutdown.
             assert!(matches!(
                 results.recv_timeout(Duration::from_secs(30)),
