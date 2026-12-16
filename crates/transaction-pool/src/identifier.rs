@@ -29,9 +29,9 @@ impl SenderIdentifiers {
 
     /// Returns the existing [`SenderId`] or assigns a new one if it's missing
     pub fn sender_id_or_create(&mut self, addr: Address) -> SenderId {
-        self.sender_id(&addr).unwrap_or_else(|| {
-            let id = self.next_id();
-            self.address_to_id.insert(addr, id);
+        *self.address_to_id.entry(addr).or_insert_with(|| {
+            let id = SenderId(self.id);
+            self.id = self.id.wrapping_add(1);
             self.sender_to_address.insert(id, addr);
             id
         })
@@ -43,13 +43,6 @@ impl SenderIdentifiers {
         addrs: impl IntoIterator<Item = Address>,
     ) -> Vec<SenderId> {
         addrs.into_iter().map(|addr| self.sender_id_or_create(addr)).collect()
-    }
-
-    /// Returns the current identifier and increments the counter.
-    fn next_id(&mut self) -> SenderId {
-        let id = self.id;
-        self.id = self.id.wrapping_add(1);
-        id.into()
     }
 }
 
@@ -236,6 +229,8 @@ mod tests {
         let id1 = identifiers.sender_id_or_create(address);
         let id2 = identifiers.sender_id_or_create(address);
         assert_eq!(id1, id2);
+        assert_eq!(identifiers.id, 1);
+        assert_eq!(identifiers.address(&id1), Some(&address));
     }
 
     #[test]
@@ -249,19 +244,19 @@ mod tests {
     }
 
     #[test]
-    fn test_next_id_wrapping() {
+    fn test_sender_id_wrapping() {
         let mut identifiers = SenderIdentifiers { id: u64::MAX, ..Default::default() };
 
         // The current ID is `u64::MAX`, the next ID should wrap around to 0.
-        let id1 = identifiers.next_id();
+        let id1 = identifiers.sender_id_or_create(Address::repeat_byte(1));
         assert_eq!(id1, SenderId(u64::MAX));
 
         // The next ID should now be 0 because of wrapping.
-        let id2 = identifiers.next_id();
+        let id2 = identifiers.sender_id_or_create(Address::repeat_byte(2));
         assert_eq!(id2, SenderId(0));
 
         // And then 1, continuing incrementing.
-        let id3 = identifiers.next_id();
+        let id3 = identifiers.sender_id_or_create(Address::repeat_byte(3));
         assert_eq!(id3, SenderId(1));
     }
 
