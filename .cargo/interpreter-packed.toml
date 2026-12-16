@@ -1,0 +1,4 @@
+# Experimental packed interpreter for 64-bit targets only.
+# Apply with: cargo --config .cargo/interpreter-packed.toml build --release
+[env]
+EVM2_DISPATCH_BACKEND = "packed"
