@@ -1133,9 +1133,9 @@ where
             chunking_length,
             self.chunk_size,
             self.max_targets_for_chunking,
-            self.proof_worker_handle.has_multiple_idle_account_workers(),
-            self.proof_worker_handle.has_multiple_idle_storage_workers(),
-            MultiProofTargetsV2::chunks,
+            self.proof_worker_handle.has_multiple_idle_account_workers() ||
+                self.proof_worker_handle.has_multiple_idle_storage_workers(),
+            self.proof_worker_handle.total_storage_workers(),
             |proof_targets| {
                 if dispatch_error.is_some() {
                     return;
@@ -1557,34 +1557,63 @@ const INITIAL_UPDATE_BATCH_SIZE: usize = 64;
 /// another thread and waiting for them to come back costs more than the work.
 const INLINE_STORAGE_WORK_UNITS: usize = 16;
 
-/// Dispatches work items as a single unit or in chunks based on target size and worker
-/// availability.
-#[expect(clippy::too_many_arguments)]
-fn dispatch_with_chunking<T, I>(
-    items: T,
+/// Keeps account proofs at the configured width. For skewed storage batches a small
+/// first job lets a worker start walking the trie while the rest are queued.
+fn dispatch_with_chunking(
+    mut targets: MultiProofTargetsV2,
     chunking_len: usize,
     chunk_size: usize,
     max_targets_for_chunking: usize,
-    has_multiple_idle_account_workers: bool,
-    has_multiple_idle_storage_workers: bool,
-    chunker: impl FnOnce(T, usize) -> I,
-    mut dispatch: impl FnMut(T),
-) where
-    I: IntoIterator<Item = T>,
-{
-    let has_full_chunks = chunking_len >= chunk_size.saturating_mul(2);
+    idle: bool,
+    workers: usize,
+    mut dispatch: impl FnMut(MultiProofTargetsV2),
+) {
+    const MAX_STORAGE_CHUNK: usize = 32;
     let should_chunk = chunking_len > max_targets_for_chunking ||
-        (has_full_chunks &&
-            (has_multiple_idle_account_workers || has_multiple_idle_storage_workers));
-
-    if should_chunk && chunking_len > chunk_size {
-        for chunk in chunker(items, chunk_size) {
-            dispatch(chunk);
-        }
-        return;
+        (idle && chunking_len >= chunk_size.saturating_mul(2));
+    if !should_chunk || chunking_len <= chunk_size {
+        return dispatch(targets)
     }
 
-    dispatch(items);
+    let slots = chunking_len - targets.account_targets.len();
+    let adaptive = chunk_size == reth_engine_primitives::DEFAULT_MULTIPROOF_TASK_CHUNK_SIZE;
+    let share = slots.div_ceil(workers).min(max_targets_for_chunking);
+    let spread = adaptive &&
+        targets.storage_targets.len() >= workers &&
+        targets.storage_targets.values().all(|keys| keys.len() <= share);
+    if spread || (adaptive && slots >= 4 * workers * chunk_size) {
+        if !targets.account_targets.is_empty() {
+            let account_targets = std::mem::take(&mut targets.account_targets);
+            let accounts = MultiProofTargetsV2 { account_targets, ..Default::default() };
+            accounts.chunks(chunk_size).for_each(&mut dispatch);
+        }
+        // Dispatch already produces a separate job for each storage owner. Avoid walking
+        // shared paths twice when no owner has more than one worker's share.
+        if spread {
+            return dispatch(targets)
+        }
+        if let Some((&address, keys)) =
+            targets.storage_targets.iter_mut().max_by_key(|(_, keys)| keys.len()) &&
+            keys.len() > chunk_size
+        {
+            let mut first = MultiProofTargetsV2::default();
+            first.storage_targets.insert(address, keys.drain(..chunk_size).collect());
+            dispatch(first);
+        }
+        // Leave two rounds of work per worker to absorb differences in proof cost.
+        let width = (slots - chunk_size).div_ceil(2 * workers).clamp(chunk_size, MAX_STORAGE_CHUNK);
+        // A global chunk boundary can split even a small owner into two jobs.
+        for (address, keys) in targets.storage_targets.extract_if(|_, keys| keys.len() > width) {
+            let mut owner = MultiProofTargetsV2::default();
+            owner.storage_targets.insert(address, keys);
+            owner.chunks(width).for_each(&mut dispatch);
+        }
+        if !targets.is_empty() {
+            dispatch(targets);
+        }
+        return
+    }
+    targets.chunks(chunk_size).for_each(dispatch);
 }
 
 /// RLP-encodes the account as a [`TrieAccount`] leaf value, or returns empty for deletions.
@@ -2223,6 +2252,44 @@ mod tests {
         drop(updates_tx);
         drop(task);
         drain_sparse_trie_tasks(&runtime);
+    }
+
+    #[test]
+    fn storage_proof_chunks_preserve_targets_and_bound_large_owners() {
+        let width = reth_engine_primitives::DEFAULT_MULTIPROOF_TASK_CHUNK_SIZE;
+        let limit = 70;
+        for (workers, owners, slots, size, expected) in [
+            (2, 2, 64, width, vec![64]),
+            (1, 1, limit + 1, width, vec![5, 32, 32, 2]),
+            (2, 1, 40, width, vec![5, 9, 9, 9, 8]),
+            (2, 1, 40, 10, vec![10; 4]),
+        ] {
+            let mut targets = MultiProofTargetsV2::default();
+            let keys = (0..slots).map(|i| B256::from(U256::from(i))).collect::<Vec<_>>();
+            for owner in 0..owners {
+                let address = B256::repeat_byte(owner);
+                targets
+                    .storage_targets
+                    .insert(address, keys.iter().copied().map(ProofV2Target::new).collect());
+            }
+            let mut chunks = Vec::new();
+            dispatch_with_chunking(
+                targets,
+                slots * usize::from(owners),
+                size,
+                limit,
+                true,
+                workers,
+                |chunk| chunks.push(chunk),
+            );
+            for owner in 0..owners {
+                let jobs = chunks
+                    .iter()
+                    .filter_map(|chunk| chunk.storage_targets.get(&B256::repeat_byte(owner)));
+                assert_eq!(jobs.clone().map(Vec::len).collect::<Vec<_>>(), expected);
+                assert!(jobs.flatten().map(ProofV2Target::key).eq(keys.iter().copied()));
+            }
+        }
     }
 
     #[reth_concurrency::test]
