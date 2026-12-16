@@ -59,8 +59,8 @@ use tracing::{debug, debug_span, error, instrument, trace_span};
 ///    [`ProofWorkerHandle::results`], reveals account proofs locally, and queues storage proofs on
 ///    the corresponding address' [`StorageTrieState`].
 /// 3. **Storage jobs:** [`Self::spawn_storage_jobs`] moves each [`StorageTrieWork`] into a rayon
-///    closure. A pass reveals queued proofs, applies unblocked leaves, and hashes the storage trie
-///    once its pending leaves are drained. It sends [`StorageJobMessage::Done`] via
+///    closure. A pass reveals queued proofs and applies unblocked leaves. After the finish marker
+///    it also hashes drained tries. It sends [`StorageJobMessage::Done`] via
 ///    [`Self::storage_done_tx`] to [`Self::storage_done_rx`], returning ownership of the payload
 ///    along with newly discovered proof targets, cache counters, and any error. Small or
 ///    target-only passes run inline and apply the same output directly.
@@ -822,7 +822,7 @@ where
         let mut job_units = 0;
         for (address, state) in &self.storage {
             let StorageTrieState::Idle(work) = state else { continue };
-            if !work.has_work() {
+            if !(work.has_work() || (self.finished_state_updates && work.needs_root())) {
                 continue;
             }
             if !work.is_target_only() {
@@ -835,7 +835,7 @@ where
         }
 
         let inline_round = job_units <= INLINE_STORAGE_WORK_UNITS;
-        let new_epoch = self.new_epoch;
+        let new_epoch = self.finished_state_updates.then_some(self.new_epoch);
         let retain_updates = self.trie.retains_updates();
         let started = Instant::now();
         let mut jobs = Vec::new();
@@ -933,7 +933,7 @@ where
 
         let parent_span = debug_span!("spawn_storage_jobs", n = jobs.len());
         let chunk_len = storage_job_chunk_len(jobs.len());
-        let new_epoch = self.new_epoch;
+        let new_epoch = self.finished_state_updates.then_some(self.new_epoch);
         let retain_updates = self.trie.retains_updates();
         while !jobs.is_empty() {
             let chunk = jobs.split_off(jobs.len().saturating_sub(chunk_len));
@@ -1056,8 +1056,9 @@ where
                 };
 
                 if let Some(work) = updated_storage {
-                    if !work.pending.is_empty() {
-                        // If account has pending storage updates, it is still pending.
+                    // A later write can invalidate the root. Keep the account pending until
+                    // the finish marker, but continue fetching and revealing its proofs.
+                    if !work.pending.is_empty() || (!self.finished_state_updates && work.needs_root()) {
                         return true;
                     } else if let Some(account) = account.take() {
                         let storage_root = work.trie.root(new_epoch).expect("updates are drained, storage trie should be revealed by now");
@@ -1295,8 +1296,8 @@ impl<S: SparseTrie + Default> StorageTrieWork<S> {
     }
 
     /// Reveals the queued proof nodes, applies the leaf updates that are not blocked by a blinded
-    /// node, and recomputes the root once nothing is left to apply.
-    fn run(&mut self, new_epoch: TrieNodeEpoch, retain_updates: bool) -> StorageWorkOutput {
+    /// node, and computes the root when the final epoch is supplied.
+    fn run(&mut self, new_epoch: Option<TrieNodeEpoch>, retain_updates: bool) -> StorageWorkOutput {
         let Self { trie, pending, proofs, fetched, dirty, .. } = self;
         *dirty = false;
         let mut output = StorageWorkOutput::default();
@@ -1331,7 +1332,9 @@ impl<S: SparseTrie + Default> StorageTrieWork<S> {
             }
         }
 
-        if self.needs_root() {
+        if let Some(new_epoch) = new_epoch &&
+            self.needs_root()
+        {
             self.trie.root(new_epoch);
         }
 
@@ -1366,9 +1369,8 @@ impl<S: SparseTrie + Default> StorageTrieWork<S> {
         self.queue_updates(updates);
     }
 
-    /// Returns whether a pass would do anything.
-    fn has_work(&self) -> bool {
-        debug_assert!(self.dirty || !self.needs_root(), "a drained pass must hash its trie");
+    /// Returns whether a pass has new proofs or leaves to process.
+    const fn has_work(&self) -> bool {
         self.dirty
     }
 
@@ -1417,7 +1419,11 @@ struct StorageTrieJob<S> {
 }
 
 impl<S: SparseTrie + Default> StorageTrieJob<S> {
-    fn run(mut self, new_epoch: TrieNodeEpoch, retain_updates: bool) -> StorageTrieJobDone<S> {
+    fn run(
+        mut self,
+        new_epoch: Option<TrieNodeEpoch>,
+        retain_updates: bool,
+    ) -> StorageTrieJobDone<S> {
         let output = self.work.run(new_epoch, retain_updates);
         StorageTrieJobDone { address: self.address, work: self.work, output }
     }
@@ -2004,7 +2010,7 @@ mod tests {
         task.apply_new_updates().unwrap();
 
         let mut work = check_out_storage(&mut task, address);
-        let output = work.run(task.new_epoch, true);
+        let output = work.run(Some(task.new_epoch), true);
         assert_eq!(work.pending.len(), 4, "the blind pass keeps its original updates");
         assert_eq!(output.targets.len(), 4);
 
@@ -2137,7 +2143,7 @@ mod tests {
         assert_eq!(trie.retained_storage_tries_count(), 1, "only the idle trie can be reused");
 
         // Complete the held job after teardown, when its payload must be dropped by the sender.
-        let done = StorageTrieJob { address, work }.run(epoch, false);
+        let done = StorageTrieJob { address, work }.run(Some(epoch), false);
         assert!(done_tx.send(StorageJobMessage::Done(done)).is_err());
         drop(updates_tx);
         drain_sparse_trie_tasks(&runtime);
@@ -2325,6 +2331,18 @@ mod tests {
             state.accounts.insert(*address, Some(account.clone()));
             state.storages.entry(*address).or_default().storage.extend(storage.iter().copied());
         }
+        // Apply the first write while the stream is open. The next batch replaces it.
+        let (address, _, storage) = &accounts[0];
+        let mut first = HashedPostState::default();
+        first.storages.entry(*address).or_default().storage.insert(storage[0].0, U256::MAX);
+        task.on_hashed_state_update(first);
+        task.pending_updates = 1;
+        assert!(!task.make_progress().unwrap());
+        assert!(
+            matches!(&task.storage[address], StorageTrieState::Idle(work) if work.needs_root())
+        );
+        assert!(task.pending_account_updates.contains_key(address));
+
         updates_tx.send(StateRootMessage::HashedStateUpdate(state)).unwrap();
         updates_tx.send(StateRootMessage::FinishedStateUpdates).unwrap();
 
