@@ -75,11 +75,10 @@ type FixedCache<K, V, H = DefaultHashBuilder> = fixed_cache::Cache<K, V, H, Epoc
 
 /// A wrapper of a state provider and a shared cache.
 ///
-/// [`CacheFillMode`] controls whether misses populate the shared cache. This is used by background
-/// prewarmers and speculative execution workers that intentionally seed the cache for other
-/// readers. Canonical execution usually leaves this disabled because the EVM database `State`
-/// already caches reads during the block, and the shared cache is updated after the block from the
-/// final [`BundleState`]. See also [`ExecutionCache::insert_state`].
+/// [`CacheFillMode`] controls whether misses populate the shared cache. Canonical execution and
+/// background prewarmers retain parent-state reads for subsequent readers. The EVM database also
+/// caches reads locally during the block, and committed account and storage changes are published
+/// afterward from the final [`BundleState`]. See also [`ExecutionCache::insert_state`].
 ///
 /// Execution-cache and txpool-snapshot hit/miss metrics are recorded separately when
 /// [`CachedStateMetrics`] is provided. Slow-block [`CacheStats`] are controlled separately by
@@ -1631,5 +1630,83 @@ mod tests {
             capacity, 16384,
             "code cache should have 16384 entries with default 4 GB budget"
         );
+    }
+
+    #[reth_concurrency::test]
+    fn read_through_retains_state_across_provider_wrappers() {
+        let address = Address::with_last_byte(1);
+        let key = StorageKey::with_last_byte(2);
+        let provider = MockEthProvider::default();
+        provider.extend_accounts(vec![(
+            address,
+            ExtendedAccount::new(3, U256::from(4)).extend_storage(vec![(key, U256::from(5))]),
+        )]);
+        let caches = ExecutionCache::new(1_000);
+        let reader = CachedStateProvider::new_with_mode(
+            provider.into_evm_state_provider(),
+            caches.clone(),
+            CacheFillMode::FillOnMiss,
+            Some(CachedStateMetrics::zeroed(CachedStateMetricsSource::Test)),
+            None,
+        );
+        let expected = reader.basic_account(&address).unwrap();
+        assert!(expected.is_some());
+        assert_eq!(reader.storage(address, key).unwrap(), Some(U256::from(5)));
+        drop(reader);
+        // An empty backing provider makes a retained hit distinguishable from another load.
+        let reader = CachedStateProvider::new_with_mode(
+            MockEthProvider::default().into_evm_state_provider(),
+            caches,
+            CacheFillMode::FillOnMiss,
+            None,
+            None,
+        );
+        assert_eq!(reader.basic_account(&address).unwrap(), expected);
+        assert_eq!(reader.storage(address, key).unwrap(), Some(U256::from(5)));
+    }
+
+    #[reth_concurrency::test]
+    fn committed_creation_replaces_read_through_absence_and_zero() {
+        let address = Address::with_last_byte(1);
+        let key = StorageKey::from(U256::from(2));
+        let caches = ExecutionCache::new(1_000);
+        let reader = CachedStateProvider::new_with_mode(
+            MockEthProvider::default().into_evm_state_provider(),
+            caches.clone(),
+            CacheFillMode::FillOnMiss,
+            None,
+            None,
+        );
+        assert_eq!(reader.basic_account(&address).unwrap(), None);
+        assert_eq!(reader.storage(address, key).unwrap(), None);
+        assert_eq!(caches.0.account_cache.get(&address), Some(None));
+        assert_eq!(caches.0.storage_cache.get(&(address, key)), Some(U256::ZERO));
+        drop(reader);
+        let info = AccountInfo { nonce: 1, balance: U256::from(3), ..Default::default() };
+        let bundle = BundleState {
+            state: HashMap::from_iter([(
+                address,
+                BundleAccount::new(
+                    None,
+                    Some(info.clone()),
+                    HashMap::from_iter([(
+                        U256::from(2),
+                        StorageSlot::new_changed(U256::ZERO, U256::from(7)),
+                    )]),
+                    AccountStatus::InMemoryChange,
+                ),
+            )]),
+            ..Default::default()
+        };
+        caches.insert_state(&bundle).unwrap();
+        let reader = CachedStateProvider::new_with_mode(
+            MockEthProvider::default().into_evm_state_provider(),
+            caches,
+            CacheFillMode::FillOnMiss,
+            None,
+            None,
+        );
+        assert_eq!(reader.basic_account(&address).unwrap(), Some(Account::from(&info)));
+        assert_eq!(reader.storage(address, key).unwrap(), Some(U256::from(7)));
     }
 }

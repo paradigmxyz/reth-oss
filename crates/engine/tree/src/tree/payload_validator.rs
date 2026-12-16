@@ -678,17 +678,9 @@ where
         // 1. fill_on_miss?
         // 2. instrument_state_provider?
         //
-        // `fill_on_miss` controls whether the loaded value after a cache miss will be inserted
-        // back into the cache. On a glance it seems to be always useful to do this. However,
-        // in practice, for the serial/non-BAL execution, it's not needed and is net negative:
-        //
-        // - It's not necessary because the revm machinery provides layer of caching itself. That
-        //   means a value for a miss will be recorded in revm's cache.
-        // - Inserting back into the cache is not free.
-        // - After execution, the execution post-state will be dumped into the execution cache as
-        //   whole anyway.
-        //
-        // Therefore, there `fill_on_miss` is going to be false for those paths.
+        // Retain parent-state reads in the shared cache as well as the block-local EVM cache.
+        // After execution, the committed bundle replaces entries changed by the block.
+        // The fill policy also remains explicit for the BAL execution paths below.
         //
         // The second parameter `instrument_state_provider` controls whether we should
         // instrument the state provider with metrics.
@@ -745,7 +737,7 @@ where
         let execution_result = if parallel_bal_execution {
             self.execute_block_bal(env, &input, &handle, &make_state_provider)
         } else {
-            let state_provider = make_state_provider(false);
+            let state_provider = make_state_provider(true);
             match state_provider {
                 Ok(state_provider) => self.execute_block(
                     state_provider,
