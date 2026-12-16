@@ -221,6 +221,10 @@ pub struct EngineMetrics {
     pub(crate) backpressure_active: Gauge,
     /// Time spent blocked waiting on persistence because backpressure was active.
     pub(crate) backpressure_stall_duration: Histogram,
+    /// Queue time for reth_newPayload outside the last 64 recorded backpressure stalls.
+    pub(crate) payload_queue_duration: Histogram,
+    /// Explicit wait for in-flight persistence when requested by reth_newPayload.
+    pub(crate) explicit_persistence_wait: Histogram,
     /// Tracks the how often we failed to deliver a newPayload response.
     ///
     /// This effectively tracks how often the message sender dropped the channel and indicates a CL

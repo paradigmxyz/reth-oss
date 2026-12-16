@@ -57,6 +57,9 @@ use tokio::sync::oneshot;
 use tracing::{span::Attributes, Id, Subscriber};
 use tracing_subscriber::{layer::Context, prelude::*, registry::LookupSpan, Layer};
 
+#[path = "persistence_bench.rs"]
+mod persistence_bench;
+
 /// Wraps blocks as if they had been downloaded without any access list data.
 fn downloaded_blocks<B: reth_primitives_traits::Block>(
     blocks: Vec<reth_primitives_traits::SealedBlock<B>>,

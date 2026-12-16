@@ -1,7 +1,9 @@
 use crate::{
     bundle_state::BundleAccount,
     prefix_set::{PrefixSetMut, TriePrefixSetsMut},
-    utils::{extend_sorted_vec, kway_merge_disjoint_sorted, kway_merge_sorted},
+    utils::{
+        extend_sorted_vec, for_each_storage_match, kway_merge_disjoint_sorted, kway_merge_sorted,
+    },
     KeyHasher, Nibbles,
 };
 use alloc::{borrow::Cow, vec::Vec};
@@ -553,56 +555,43 @@ impl HashedPostStateSorted {
             mask.iter().map(|item| item.accounts.as_slice()),
         ));
 
+        #[derive(Default)]
         struct StorageAcc<'a> {
             slot_count: usize,
             slices: Vec<&'a [(B256, U256)]>,
+            masks: Vec<&'a [(B256, U256)]>,
         }
 
-        #[derive(Default)]
-        struct StorageMaskAcc<'a> {
-            slices: Vec<&'a [(B256, U256)]>,
-        }
-
-        let mut storages = B256Map::with_capacity_and_hasher(
+        let mut storages = B256Map::<StorageAcc<'_>>::with_capacity_and_hasher(
             batch.iter().map(|item| item.storages.len()).sum(),
             Default::default(),
         );
 
         for item in batch.iter().rev() {
             for (hashed_address, storage) in &item.storages {
-                let entry = storages
-                    .entry(*hashed_address)
-                    .or_insert_with(|| StorageAcc { slot_count: 0, slices: Vec::new() });
+                let entry = storages.entry(*hashed_address).or_default();
                 entry.slices.push(storage.storage_slots.as_slice());
                 entry.slot_count += storage.storage_slots.len();
             }
         }
 
-        let mut storage_masks: B256Map<StorageMaskAcc<'a>> = B256Map::with_capacity_and_hasher(
-            mask.iter().map(|item| item.storages.len()).sum(),
-            Default::default(),
-        );
         for item in mask {
-            for (hashed_address, storage) in &item.storages {
-                let entry = storage_masks.entry(*hashed_address).or_default();
-                entry.slices.push(storage.storage_slots.as_slice());
-            }
+            for_each_storage_match(&mut storages, &item.storages, |entry, storage| {
+                if !storage.storage_slots.is_empty() {
+                    entry.masks.push(&storage.storage_slots);
+                }
+            });
         }
 
         let storages = storages
             .into_iter()
             .filter_map(|(hashed_address, entry)| {
-                let slot_count = entry.slot_count;
-                let storage_slots = match storage_masks.get(&hashed_address) {
-                    Some(mask_entry) => {
-                        let mut storage_slots = Vec::with_capacity(slot_count);
-                        storage_slots.extend(kway_merge_disjoint_sorted(
-                            entry.slices,
-                            mask_entry.slices.iter().copied(),
-                        ));
-                        storage_slots
-                    }
-                    None => kway_merge_sorted(entry.slices),
+                let storage_slots = if entry.masks.is_empty() {
+                    kway_merge_sorted(entry.slices)
+                } else {
+                    let mut slots = Vec::with_capacity(entry.slot_count);
+                    slots.extend(kway_merge_disjoint_sorted(entry.slices, entry.masks));
+                    slots
                 };
 
                 (!storage_slots.is_empty() || mask.is_empty())

@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use alloy_primitives::map::B256Map;
 use core::cmp::Ordering;
 use itertools::Itertools;
 
@@ -134,6 +135,27 @@ where
     out.extend(b.cloned());
 
     *target = out;
+}
+
+/// Visits storage owners present in both the batch and a mask block.
+pub(crate) fn for_each_storage_match<'a, B, M>(
+    batch: &mut B256Map<B>,
+    mask: &'a B256Map<M>,
+    mut visit: impl FnMut(&mut B, &'a M),
+) {
+    if batch.len() < mask.len() {
+        for (owner, entry) in batch {
+            if let Some(storage) = mask.get(owner) {
+                visit(entry, storage);
+            }
+        }
+    } else {
+        for (owner, storage) in mask {
+            if let Some(entry) = batch.get_mut(owner) {
+                visit(entry, storage);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

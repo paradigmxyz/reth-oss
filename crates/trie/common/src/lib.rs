@@ -88,6 +88,9 @@ pub mod updates;
 /// Utilities used by other modules in this crate.
 mod utils;
 
+#[cfg(test)]
+mod mask_bench;
+
 /// Bincode-compatible serde implementations for trie types.
 ///
 /// `bincode` crate allows for more efficient serialization of trie types, because it allows

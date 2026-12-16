@@ -1,5 +1,7 @@
 use crate::{
-    utils::{extend_sorted_vec, kway_merge_disjoint_sorted, kway_merge_sorted},
+    utils::{
+        extend_sorted_vec, for_each_storage_match, kway_merge_disjoint_sorted, kway_merge_sorted,
+    },
     BranchNodeCompact, HashBuilder, Nibbles,
 };
 use alloc::{
@@ -682,56 +684,43 @@ impl TrieUpdatesSorted {
             mask.iter().map(|item| item.account_nodes.as_slice()),
         ));
 
+        #[derive(Default)]
         struct StorageAcc<'a> {
             node_count: usize,
             slices: Vec<&'a [(Nibbles, Option<BranchNodeCompact>)]>,
+            masks: Vec<&'a [(Nibbles, Option<BranchNodeCompact>)]>,
         }
 
-        #[derive(Default)]
-        struct StorageMaskAcc<'a> {
-            slices: Vec<&'a [(Nibbles, Option<BranchNodeCompact>)]>,
-        }
-
-        let mut storage_tries = B256Map::with_capacity_and_hasher(
+        let mut storage_tries = B256Map::<StorageAcc<'_>>::with_capacity_and_hasher(
             batch.iter().map(|item| item.storage_tries.len()).sum(),
             Default::default(),
         );
 
         for item in batch.iter().rev() {
             for (hashed_address, storage_trie) in &item.storage_tries {
-                let entry = storage_tries
-                    .entry(*hashed_address)
-                    .or_insert_with(|| StorageAcc { node_count: 0, slices: Vec::new() });
+                let entry = storage_tries.entry(*hashed_address).or_default();
                 entry.slices.push(storage_trie.storage_nodes.as_slice());
                 entry.node_count += storage_trie.storage_nodes.len();
             }
         }
 
-        let mut storage_masks: B256Map<StorageMaskAcc<'a>> = B256Map::with_capacity_and_hasher(
-            mask.iter().map(|item| item.storage_tries.len()).sum(),
-            Default::default(),
-        );
         for item in mask {
-            for (hashed_address, storage_trie) in &item.storage_tries {
-                let entry = storage_masks.entry(*hashed_address).or_default();
-                entry.slices.push(storage_trie.storage_nodes.as_slice());
-            }
+            for_each_storage_match(&mut storage_tries, &item.storage_tries, |entry, storage| {
+                if !storage.storage_nodes.is_empty() {
+                    entry.masks.push(&storage.storage_nodes);
+                }
+            });
         }
 
         let storage_tries = storage_tries
             .into_iter()
             .filter_map(|(hashed_address, entry)| {
-                let node_count = entry.node_count;
-                let storage_nodes = match storage_masks.get(&hashed_address) {
-                    Some(mask_entry) => {
-                        let mut storage_nodes = Vec::with_capacity(node_count);
-                        storage_nodes.extend(kway_merge_disjoint_sorted(
-                            entry.slices,
-                            mask_entry.slices.iter().copied(),
-                        ));
-                        storage_nodes
-                    }
-                    None => kway_merge_sorted(entry.slices),
+                let storage_nodes = if entry.masks.is_empty() {
+                    kway_merge_sorted(entry.slices)
+                } else {
+                    let mut nodes = Vec::with_capacity(entry.node_count);
+                    nodes.extend(kway_merge_disjoint_sorted(entry.slices, entry.masks));
+                    nodes
                 };
 
                 (!storage_nodes.is_empty() || mask.is_empty())

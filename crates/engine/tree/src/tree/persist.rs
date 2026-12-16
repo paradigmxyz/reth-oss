@@ -49,7 +49,7 @@ where
     /// How many canonical blocks are retained in memory. A large count means persistence is
     /// falling behind execution.
     fn persistence_gap(&self) -> u64 {
-        self.canonical_in_memory_state().canonical_chain().count() as u64
+        self.canonical_in_memory_state().in_memory_state().block_counts().canonical as u64
     }
 
     /// How many blocks beyond the configured in-memory buffer are awaiting persistence.
@@ -294,11 +294,7 @@ where
                     return None
                 }
 
-                let persistence_threshold =
-                    usize::try_from(self.config.persistence_threshold()).unwrap_or(usize::MAX);
-                if self.canonical_in_memory_state().canonical_chain().count() <=
-                    persistence_threshold
-                {
+                if self.persistence_gap() <= self.config.persistence_threshold() {
                     return None
                 }
 
@@ -421,9 +417,20 @@ where
 
     /// This method tries to detect whether on-disk and in-memory states have diverged. It might
     /// happen if a reorg is happening while we are persisting a block.
-    fn find_disk_reorg(&self) -> ProviderResult<Option<u64>> {
+    pub(super) fn find_disk_reorg(&self) -> ProviderResult<Option<u64>> {
         let mut canonical = self.state.tree_state.current_canonical_head;
         let mut persisted = self.persistence_state.last_persisted_block;
+
+        // The tree owns the only writer. Both endpoints must belong to its canonical
+        // chain, since executed siblings may still be retained during a disk reorg.
+        let state = self.canonical_in_memory_state();
+        if canonical.number > persisted.number &&
+            persisted.number > self.persistence_state.last_state_trie_persisted_block.number &&
+            state.hash_by_number(persisted.number) == Some(persisted.hash) &&
+            state.hash_by_number(canonical.number) == Some(canonical.hash)
+        {
+            return Ok(None)
+        }
 
         let parent_num_hash = |num_hash: NumHash| -> ProviderResult<NumHash> {
             Ok(self

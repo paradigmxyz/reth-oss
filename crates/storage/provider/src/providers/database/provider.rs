@@ -4371,8 +4371,8 @@ mod tests {
     use reth_testing_utils::generators::{self, random_block, BlockParams};
     use reth_trie::{
         bundle_state::{BundleState, RevertToSlot},
-        HashedPostState, KeccakKeyHasher, Nibbles, SortedTrieData, StoredNibbles,
-        StoredNibblesSubKey,
+        BranchNodeCompact, HashedPostState, HashedStorageSorted, KeccakKeyHasher, Nibbles,
+        SortedTrieData, StoredNibbles, StoredNibblesSubKey,
     };
     use std::{sync::mpsc, time::Duration};
 
@@ -5266,6 +5266,83 @@ mod tests {
             .unwrap();
         assert_eq!(masked_entries.len(), 1);
         assert_eq!(masked_entries[0].1.nibbles.0, masked_storage_node);
+    }
+
+    #[test]
+    #[ignore = "local benchmark"]
+    fn bench_masked_persistence() {
+        for (name, width, mask_width, shared) in
+            [("small", 16usize, 256, 16), ("mixed", 128, 128, 32), ("dense", 128, 128, 128)]
+        {
+            let factory = create_test_provider_factory();
+            factory.set_storage_settings_cache(StorageSettings::v2());
+            let mut builder = TestBlockBuilder::eth().with_state();
+            let genesis = builder.get_executed_blocks(0..1).next().unwrap();
+            let db = factory.provider_rw().unwrap();
+            save_genesis(&db, &genesis).unwrap();
+            db.commit().unwrap();
+
+            let mut expected = B256Map::default();
+            let mut blocks = Vec::new();
+            for (i, block) in builder.get_executed_blocks(1..47).enumerate() {
+                let mut states = B256Map::default();
+                let mut tries = B256Map::default();
+                for owner in 0..if i < 16 { width } else { mask_width } {
+                    let id = if owner < shared { owner } else { (i + 1) * 512 + owner };
+                    let addr = keccak256(id.to_be_bytes());
+                    let value = U256::from(i + 1);
+                    let slots = (1..=4).map(|k| (B256::with_last_byte(k), value)).collect();
+                    states.insert(addr, HashedStorageSorted { storage_slots: slots });
+                    let node =
+                        BranchNodeCompact::new(if i % 2 == 0 { 3 } else { 5 }, 0, 0, vec![], None);
+                    tries.insert(
+                        addr,
+                        StorageTrieUpdatesSorted {
+                            storage_nodes: vec![(Nibbles::unpack([0x12]), Some(node))],
+                        },
+                    );
+                    expected.insert(addr, value);
+                }
+                blocks.push(ExecutedBlock::new(
+                    Arc::clone(&block.recovered_block),
+                    Arc::clone(&block.execution_output),
+                    SortedTrieData::new(
+                        Arc::new(HashedPostStateSorted::new(vec![], states)),
+                        Arc::new(TrieUpdatesSorted::new(vec![], tries)),
+                    ),
+                ));
+            }
+
+            // Seed a 30-block lag, then advance both frontiers by 16 in one transaction.
+            let db = factory.provider_rw().unwrap();
+            db.save_blocks(&SaveBlocksInput::new(blocks[..30].to_vec(), 0, 0, 30, 0)).unwrap();
+            db.commit().unwrap();
+            let input = SaveBlocksInput::new(blocks.clone(), 30, 0, 46, 16);
+            let start = Instant::now();
+            let db = factory.provider_rw().unwrap();
+            db.save_blocks(&input).unwrap();
+            let write = start.elapsed();
+            db.commit().unwrap();
+            let total = start.elapsed();
+            println!("SAMPLE,save,{name},{}", write.as_nanos());
+            println!("SAMPLE,commit_included,{name},{}", total.as_nanos());
+
+            let db = factory.provider_rw().unwrap();
+            db.save_blocks(&SaveBlocksInput::new(blocks[16..].to_vec(), 46, 16, 46, 46)).unwrap();
+            db.commit().unwrap();
+            let db = factory.provider().unwrap();
+            let finish = db.get_stage_checkpoint(StageId::Finish).unwrap().unwrap();
+            assert_eq!(finish.block_number, 46);
+            assert!(finish.finish_stage_checkpoint().is_none());
+            let mut cursor = db.tx_ref().cursor_dup_read::<tables::HashedStorages>().unwrap();
+            for (addr, value) in expected {
+                for k in 1..=4 {
+                    let key = B256::with_last_byte(k);
+                    let slot = cursor.seek_by_key_subkey(addr, key).unwrap().unwrap();
+                    assert_eq!((slot.key, slot.value), (key, value));
+                }
+            }
+        }
     }
 
     #[test]

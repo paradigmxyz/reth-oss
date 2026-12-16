@@ -16,14 +16,14 @@ use reth_chain_state::{
 };
 use reth_concurrency::sync::{
     channel,
-    channel::{mpsc, select_biased, Receiver, Sender},
+    channel::{select_biased, Receiver, Sender},
 };
 use reth_consensus::FullConsensus;
 use reth_engine_primitives::{
     BeaconEngineMessage, ConsensusEngineEvent, ExecutionPayload, ForkchoiceStateTracker,
     NewPayloadTimings, OnForkChoiceUpdated,
 };
-use reth_errors::ProviderResult;
+use reth_errors::{ProviderError, ProviderResult};
 use reth_evm::ConfigureEvm;
 use reth_payload_builder::PayloadBuilderHandle;
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
@@ -36,7 +36,13 @@ use reth_provider::{
 use reth_storage_overlay::OverlayManager;
 use reth_tasks::{spawn_thread, utils::increase_thread_priority};
 use state::TreeState;
-use std::{fmt::Debug, ops, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    fmt::Debug,
+    ops,
+    sync::Arc,
+    time::{Duration, Instant as QueueInstant},
+};
 
 use tokio::sync::{
     mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
@@ -315,6 +321,8 @@ where
     payload_builds: PayloadBuildTracker,
     /// Notifies the engine when the final active payload job finishes.
     payload_build_finished: Receiver<()>,
+    /// Recent backpressure intervals, using the same clock as the request's enqueue timestamp.
+    backpressure_stalls: VecDeque<ops::Range<QueueInstant>>,
     /// Task runtime for spawning blocking work on named, reusable threads.
     runtime: reth_tasks::Runtime,
 }
@@ -412,6 +420,7 @@ where
             execution_timing_stats: B256Map::default(),
             payload_builds,
             payload_build_finished,
+            backpressure_stalls: VecDeque::new(),
             runtime,
         }
     }
@@ -544,10 +553,7 @@ where
 
             let event = if self.should_backpressure() {
                 self.metrics.engine.backpressure_active.set(1.0);
-                let stall_start = Instant::now();
-                let event = self.wait_for_persistence_event();
-                self.metrics.engine.backpressure_stall_duration.record(stall_start.elapsed());
-                event
+                self.wait_for_persistence_event()
             } else {
                 self.metrics.engine.backpressure_active.set(0.0);
                 self.wait_for_event()
@@ -598,7 +604,17 @@ where
         let maybe_persistence = self.persistence_state.rx.take();
 
         if let Some((persistence_rx, start_time, _action)) = maybe_persistence {
-            match persistence_rx.recv() {
+            // Keep a bounded history even if this node never serves reth_newPayload.
+            const MAX_STALLS: usize = 64;
+            let start = QueueInstant::now();
+            let received = persistence_rx.recv();
+            let end = QueueInstant::now();
+            self.metrics.engine.backpressure_stall_duration.record(end - start);
+            if self.backpressure_stalls.len() == MAX_STALLS {
+                self.backpressure_stalls.pop_front();
+            }
+            self.backpressure_stalls.push_back(start..end);
+            match received {
                 Ok(result) => LoopEvent::PersistenceComplete { result, start_time },
                 Err(_) => LoopEvent::Disconnected,
             }
@@ -833,38 +849,46 @@ where
                                     "Processing reth_newPayload"
                                 );
 
-                                let backpressure_wait = enqueued_at.elapsed();
+                                // A request can arrive midway through a stall, or be delayed by
+                                // unrelated engine work between two stalls.
+                                let backpressure_wait: Duration = self
+                                    .backpressure_stalls
+                                    .iter()
+                                    .rev()
+                                    .take_while(|stall| stall.end > enqueued_at)
+                                    .map(|stall| stall.end - stall.start.max(enqueued_at))
+                                    .sum();
+                                self.metrics.engine.payload_queue_duration.record(
+                                    enqueued_at.elapsed().saturating_sub(backpressure_wait),
+                                );
 
-                                let explicit_persistence_wait = if wait_for_persistence {
-                                    let pending_persistence = self.persistence_state.rx.take();
-                                    if let Some((rx, start_time, _action)) = pending_persistence {
-                                        let (persistence_tx, persistence_rx) = mpsc::channel();
-                                        self.runtime.spawn_blocking_named(
-                                            "wait-persist",
-                                            move || {
-                                                let start = Instant::now();
-                                                let result = rx
-                                                    .recv()
-                                                    .expect("persistence state channel closed");
-                                                let _ = persistence_tx.send((
-                                                    result,
-                                                    start_time,
-                                                    start.elapsed(),
-                                                ));
-                                            },
-                                        );
-                                        let (result, start_time, wait_duration) = persistence_rx
-                                            .recv()
-                                            .expect("persistence result channel closed");
-                                        let _ = self.on_persistence_complete(result, start_time);
-                                        wait_duration
-                                    } else {
-                                        Duration::ZERO
-                                    }
+                                // The engine thread already waits synchronously before touching
+                                // the caches. Time the receive here so worker startup cannot hide
+                                // it.
+                                let explicit_persistence_wait = if wait_for_persistence &&
+                                    let Some((rx, start_time, _)) =
+                                        self.persistence_state.rx.take()
+                                {
+                                    let start = Instant::now();
+                                    let result = rx.recv().map_err(|_| {
+                                        ProviderError::other(
+                                            error::AdvancePersistenceError::ChannelClosed,
+                                        )
+                                    })?;
+                                    let waited = start.elapsed();
+                                    self.on_persistence_complete(result, start_time)
+                                        .map_err(ProviderError::other)?;
+                                    waited
                                 } else {
                                     Duration::ZERO
                                 };
 
+                                if wait_for_persistence {
+                                    self.metrics
+                                        .engine
+                                        .explicit_persistence_wait
+                                        .record(explicit_persistence_wait);
+                                }
                                 let cache_wait = wait_for_caches
                                     .then(|| self.payload_validator.wait_for_caches());
 
