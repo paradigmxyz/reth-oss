@@ -90,3 +90,7 @@ account-ext = [
     "reth-trie-common/account-ext",
     "evm2/account-ext",
 ]
+
+[[bench]]
+name = "storage_writes"
+harness = false
