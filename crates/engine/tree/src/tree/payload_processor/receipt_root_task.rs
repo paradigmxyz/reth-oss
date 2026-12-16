@@ -6,8 +6,8 @@
 //! [`OrderedTrieRootEncodedBuilder`] when possible. When the channel closes, the task returns the
 //! computed root.
 
-use alloy_eips::Encodable2718;
-use alloy_primitives::{map::HashMap, Bloom, B256};
+use alloy_consensus::TxReceipt;
+use alloy_primitives::{map::HashMap, Bloom, Log, B256};
 use reth_concurrency::sync::channel::Receiver;
 use reth_primitives_traits::Receipt;
 use reth_trie_common::ordered_root::OrderedTrieRootEncodedBuilder;
@@ -84,12 +84,12 @@ impl<R: Receipt> ReceiptRootTaskHandle<R> {
         let mut pending = HashMap::new();
 
         let mut push = |receipt: R| {
-            let receipt_with_bloom = receipt.with_bloom_ref();
+            let bloom = receipt_bloom(&receipt);
 
             encode_buf.clear();
-            receipt_with_bloom.encode_2718(&mut encode_buf);
+            receipt.eip2718_encode_with_bloom(&bloom, &mut encode_buf);
 
-            aggregated_bloom |= *receipt_with_bloom.bloom_ref();
+            aggregated_bloom |= bloom;
             builder.push_next(&encode_buf);
         };
 
@@ -131,12 +131,41 @@ impl<R: Receipt> ReceiptRootTaskHandle<R> {
     }
 }
 
+/// Skips adjacent duplicate log fields while computing a receipt bloom.
+fn receipt_bloom(receipt: &impl TxReceipt<Log = Log>) -> Bloom {
+    if let Some(bloom) = receipt.bloom_cheap() {
+        return bloom;
+    }
+
+    let Some((first, remaining)) = receipt.logs().split_first() else { return Bloom::ZERO };
+    let mut bloom = Bloom::ZERO;
+    bloom.accrue_log(first);
+    let mut previous = first;
+    for log in remaining {
+        // Identical bytes only set bits already present in this receipt's bloom.
+        if previous.address != log.address {
+            bloom.m3_2048(log.address.as_slice());
+        }
+        for (index, topic) in log.topics().iter().enumerate() {
+            if previous.topics().get(index) != Some(topic) {
+                bloom.m3_2048(topic.as_slice());
+            }
+        }
+        previous = log;
+    }
+    bloom
+}
+
 #[cfg(test)]
 mod tests {
 
     use super::*;
-    use alloy_consensus::{proofs::calculate_receipt_root, TxReceipt};
+    use alloy_consensus::{
+        proofs::calculate_receipt_root, Eip2718EncodableReceipt, ReceiptWithBloom,
+    };
+    use alloy_eips::Encodable2718;
     use alloy_primitives::{b256, Address, Bytes, Log};
+    use proptest::prelude::*;
     use reth_concurrency::sync::{channel::bounded, thread};
     use reth_ethereum_primitives::{Receipt, TxType};
 
@@ -287,5 +316,67 @@ mod tests {
         let (root, _bloom) = result_rx.try_recv().unwrap();
 
         assert_eq!(root, expected_root);
+    }
+
+    #[reth_concurrency::test]
+    fn test_receipt_bloom_repeated_fields_preserve_encoding() {
+        let topics = [B256::with_last_byte(1), B256::with_last_byte(2)];
+        let logs = vec![
+            Log::new_unchecked(Address::ZERO, topics.to_vec(), Bytes::new()),
+            Log::new_unchecked(Address::ZERO, topics.to_vec(), Bytes::new()),
+            Log::new_unchecked(Address::with_last_byte(1), vec![], Bytes::new()),
+            Log::new_unchecked(Address::ZERO, vec![topics[1]], Bytes::new()),
+            Log::new_unchecked(Address::ZERO, topics.to_vec(), Bytes::new()),
+        ];
+        for tx_type in
+            [TxType::Legacy, TxType::Eip2930, TxType::Eip1559, TxType::Eip4844, TxType::Eip7702]
+        {
+            let receipt = Receipt {
+                tx_type,
+                cumulative_gas_used: 100_000,
+                success: true,
+                logs: logs.clone(),
+            };
+            let expected = receipt.with_bloom_ref();
+            let bloom = receipt_bloom(&receipt);
+            assert_eq!(bloom, *expected.bloom_ref());
+            let mut encoded = Vec::new();
+            receipt.eip2718_encode_with_bloom(&bloom, &mut encoded);
+            assert_eq!(encoded, expected.encoded_2718());
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn test_receipt_bloom_preserves_cached_bloom() {
+        let receipt = ReceiptWithBloom {
+            receipt: Receipt::<TxType>::default(),
+            logs_bloom: Bloom::with_last_byte(1),
+        };
+        assert_eq!(receipt_bloom(&receipt), receipt.logs_bloom);
+    }
+
+    proptest! {
+        #[test]
+        fn receipt_bloom_matches_standard(
+            addresses in proptest::collection::vec(any::<[u8; 20]>(), 1..8),
+            topics in proptest::collection::vec(any::<[u8; 32]>(), 1..8),
+            fields in proptest::collection::vec(
+                (0usize..8, proptest::collection::vec(0usize..8, 0..5)),
+                0..64,
+            ),
+        ) {
+            let receipt = Receipt::<TxType> {
+                success: true,
+                logs: fields.into_iter().map(|(address, indices)| {
+                    Log::new_unchecked(
+                        Address::from(addresses[address % addresses.len()]),
+                        indices.into_iter().map(|index| B256::from(topics[index % topics.len()])).collect(),
+                        Bytes::new(),
+                    )
+                }).collect(),
+                ..Default::default()
+            };
+            prop_assert_eq!(receipt_bloom(&receipt), receipt.bloom());
+        }
     }
 }
