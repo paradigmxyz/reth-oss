@@ -251,7 +251,7 @@ where
     const PARALLEL_PREFETCH_COUNT: usize = 4;
 
     /// Size of the first parallel tx batch in non-BAL path.
-    const FIRST_PARALLEL_TX_WINDOW_SIZE: usize = 64;
+    const FIRST_PARALLEL_TX_WINDOW_SIZE: usize = 128;
 
     /// Spawns a task advancing transaction env iterator and streaming updates through a channel.
     ///
