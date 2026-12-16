@@ -77,9 +77,10 @@ type FixedCache<K, V, H = DefaultHashBuilder> = fixed_cache::Cache<K, V, H, Epoc
 ///
 /// [`CacheFillMode`] controls whether misses populate the shared cache. This is used by background
 /// prewarmers and speculative execution workers that intentionally seed the cache for other
-/// readers. Canonical execution usually leaves this disabled because the EVM database `State`
-/// already caches reads during the block, and the shared cache is updated after the block from the
-/// final [`BundleState`]. See also [`ExecutionCache::insert_state`].
+/// readers. Canonical execution leaves account and storage filling disabled because the EVM
+/// database `State` caches reads during the block, and the shared cache is updated afterward from
+/// the final [`BundleState`]. Positive bytecode reads are always retained because code is immutable
+/// by hash. See also [`ExecutionCache::insert_state`].
 ///
 /// Execution-cache and txpool-snapshot hit/miss metrics are recorded separately when
 /// [`CachedStateMetrics`] is provided. Slow-block [`CacheStats`] are controlled separately by
@@ -104,7 +105,8 @@ pub struct CachedStateProvider<S> {
     /// Provider-local txpool-cache hit/miss counters flushed when the provider is dropped.
     txpool_metric_counts: CacheMetricCounts,
 
-    /// Whether cache misses should populate the shared execution cache.
+    /// Whether state-provider misses should populate the shared execution cache.
+    /// Positive bytecode reads are retained in both modes.
     fill_mode: CacheFillMode,
 
     /// Optional cache statistics for detailed block logging. Only tracked when slow block
@@ -279,10 +281,11 @@ impl<S> Drop for CachedStateProvider<S> {
     }
 }
 
-/// Whether cache misses should populate the shared execution cache.
+/// Whether state-provider misses should populate the shared execution cache.
+/// Positive bytecode reads are retained in both modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheFillMode {
-    /// Only read existing cache entries.
+    /// Only read existing account and storage entries; retain positive bytecode reads.
     LookupOnly,
     /// Insert values loaded from the underlying provider.
     FillOnMiss,
@@ -931,7 +934,11 @@ impl<S: EvmStateProvider> EvmStateProvider for CachedStateProvider<S> {
             Ok(code)
         } else {
             self.record_code_miss();
-            self.state_provider.bytecode_by_hash(code_hash)
+            let code = self.state_provider.bytecode_by_hash(code_hash)?;
+            if let Some(code) = &code {
+                self.caches.insert_code(*code_hash, Some(code.clone()));
+            }
+            Ok(code)
         }
     }
 
@@ -1312,6 +1319,7 @@ mod tests {
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_storage_api::StateProvider;
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, StorageSlot};
+    use std::cell::RefCell;
 
     #[reth_concurrency::test]
     fn test_empty_storage_cached_state_provider() {
@@ -1631,5 +1639,82 @@ mod tests {
             capacity, 16384,
             "code cache should have 16384 entries with default 4 GB budget"
         );
+    }
+
+    #[derive(Default)]
+    struct CodeProvider {
+        code: RefCell<Option<Bytecode>>,
+        reads: Cell<usize>,
+        fail: Cell<bool>,
+    }
+
+    impl EvmStateProvider for CodeProvider {
+        fn basic_account(&self, _: &Address) -> ProviderResult<Option<Account>> {
+            Ok(None)
+        }
+
+        fn block_hash(&self, _: u64) -> ProviderResult<Option<B256>> {
+            Ok(None)
+        }
+
+        fn storage(&self, _: Address, _: StorageKey) -> ProviderResult<Option<StorageValue>> {
+            Ok(None)
+        }
+
+        fn bytecode_by_hash(&self, _: &B256) -> ProviderResult<Option<Bytecode>> {
+            self.reads.set(self.reads.get() + 1);
+            if self.fail.get() {
+                return Err(reth_errors::ProviderError::UnsupportedProvider)
+            }
+            Ok(self.code.borrow().clone())
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn canonical_code_read_populates_shared_cache() {
+        let code = Bytecode::new_raw(alloy_primitives::bytes!("6001600055"));
+        let hash = code.hash_slow();
+        let backend = CodeProvider { code: RefCell::new(Some(code.clone())), ..Default::default() };
+        let cache = ExecutionCache::new(1000);
+        let provider = CachedStateProvider::new(backend, cache.clone(), None);
+        assert_eq!(provider.bytecode_by_hash(&hash).unwrap(), Some(code.clone()));
+        assert_eq!(cache.0.code_cache.get(&hash), Some(Some(code.clone())));
+        provider.state_provider.fail.set(true);
+        assert_eq!(provider.bytecode_by_hash(&hash).unwrap(), Some(code));
+        assert_eq!(provider.state_provider.reads.get(), 1);
+    }
+
+    #[reth_concurrency::test]
+    fn canonical_missing_code_is_not_retained() {
+        let code = Bytecode::new_raw(alloy_primitives::bytes!("6001600055"));
+        let hash = code.hash_slow();
+        let cache = ExecutionCache::new(1000);
+        let provider = CachedStateProvider::new(CodeProvider::default(), cache.clone(), None);
+        assert_eq!(provider.bytecode_by_hash(&hash).unwrap(), None);
+        assert_eq!(cache.0.code_cache.get(&hash), None);
+        *provider.state_provider.code.borrow_mut() = Some(code.clone());
+        assert_eq!(provider.bytecode_by_hash(&hash).unwrap(), Some(code));
+        assert_eq!(provider.state_provider.reads.get(), 2);
+    }
+
+    #[reth_concurrency::test]
+    fn canonical_code_error_does_not_populate_cache() {
+        let code = Bytecode::new_raw(alloy_primitives::bytes!("6001600055"));
+        let hash = code.hash_slow();
+        let backend = CodeProvider {
+            code: RefCell::new(Some(code.clone())),
+            fail: Cell::new(true),
+            ..Default::default()
+        };
+        let cache = ExecutionCache::new(1000);
+        let provider = CachedStateProvider::new(backend, cache.clone(), None);
+        assert!(matches!(
+            provider.bytecode_by_hash(&hash),
+            Err(reth_errors::ProviderError::UnsupportedProvider)
+        ));
+        assert_eq!(cache.0.code_cache.get(&hash), None);
+        provider.state_provider.fail.set(false);
+        assert_eq!(provider.bytecode_by_hash(&hash).unwrap(), Some(code));
+        assert_eq!(provider.state_provider.reads.get(), 2);
     }
 }
