@@ -2,7 +2,7 @@
 use crate::TxPoolPrewarmCacheSnapshot;
 use alloy_primitives::{
     map::{DefaultHashBuilder, FbBuildHasher},
-    Address, StorageKey, StorageValue, B256,
+    Address, FixedBytes, StorageKey, StorageValue, B256,
 };
 use fixed_cache::{AnyRef, CacheConfig, Stats, StatsHandler};
 use metrics::{Counter, Gauge, Histogram};
@@ -57,9 +57,12 @@ const ESTIMATED_AVG_CODE_SIZE: usize = 8 * 1024;
 const CODE_CACHE_ENTRY_SIZE: usize =
     fixed_cache_key_size_with_value::<Address>(ESTIMATED_AVG_CODE_SIZE);
 
+/// Byte width of the storage owner and slot, encoded as a single fixed-size cache key.
+const STORAGE_CACHE_KEY_SIZE: usize = size_of::<Address>() + size_of::<StorageKey>();
+
 /// Size in bytes of a single storage cache entry.
 const STORAGE_CACHE_ENTRY_SIZE: usize =
-    fixed_cache_entry_size::<(Address, StorageKey), StorageValue>();
+    fixed_cache_entry_size::<FixedBytes<STORAGE_CACHE_KEY_SIZE>, StorageValue>();
 
 /// Size in bytes of a single account cache entry.
 const ACCOUNT_CACHE_ENTRY_SIZE: usize = fixed_cache_entry_size::<Address, Option<Account>>();
@@ -837,6 +840,11 @@ fn nonzero_storage_value(value: StorageValue) -> Option<StorageValue> {
     (!value.is_zero()).then_some(value)
 }
 
+#[inline]
+fn storage_cache_key(address: Address, key: StorageKey) -> FixedBytes<STORAGE_CACHE_KEY_SIZE> {
+    address.0.concat_const(key)
+}
+
 impl<S: EvmStateProvider> EvmStateProvider for CachedStateProvider<S> {
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
         if let Some(snapshot) = &self.txpool_snapshot {
@@ -895,7 +903,9 @@ impl<S: EvmStateProvider> EvmStateProvider for CachedStateProvider<S> {
                     Ok(nonzero_storage_value(value))
                 }
             }
-        } else if let Some(value) = self.caches.0.storage_cache.get(&(account, storage_key)) {
+        } else if let Some(value) =
+            self.caches.0.storage_cache.get(&storage_cache_key(account, storage_key))
+        {
             self.record_storage_hit();
             Ok(nonzero_storage_value(value))
         } else {
@@ -960,7 +970,11 @@ struct ExecutionCacheInner {
     code_cache: FixedCache<B256, Option<Bytecode>, FbBuildHasher<32>>,
 
     /// Flat storage cache: maps `(Address, StorageKey)` to storage value.
-    storage_cache: FixedCache<(Address, StorageKey), StorageValue>,
+    storage_cache: FixedCache<
+        FixedBytes<STORAGE_CACHE_KEY_SIZE>,
+        StorageValue,
+        FbBuildHasher<STORAGE_CACHE_KEY_SIZE>,
+    >,
 
     /// Cache for basic account information (nonce, balance, code hash).
     account_cache: FixedCache<Address, Option<Account>, FbBuildHasher<20>>,
@@ -1016,7 +1030,7 @@ impl ExecutionCache {
         Self(Arc::new(ExecutionCacheInner {
             code_cache: FixedCache::new(code_capacity, FbBuildHasher::<32>::default())
                 .with_stats(Some(Stats::new(code_stats.clone()))),
-            storage_cache: FixedCache::new(storage_capacity, DefaultHashBuilder::default())
+            storage_cache: FixedCache::new(storage_capacity, FbBuildHasher::default())
                 .with_stats(Some(Stats::new(storage_stats.clone()))),
             account_cache: FixedCache::new(account_capacity, FbBuildHasher::<20>::default())
                 .with_stats(Some(Stats::new(account_stats.clone()))),
@@ -1059,10 +1073,11 @@ impl ExecutionCache {
         f: impl FnOnce() -> Result<StorageValue, E>,
     ) -> Result<CachedStatus<StorageValue>, E> {
         let mut miss = false;
-        let result = self.0.storage_cache.get_or_try_insert_with((address, key), |_| {
-            miss = true;
-            f()
-        })?;
+        let result =
+            self.0.storage_cache.get_or_try_insert_with(storage_cache_key(address, key), |_| {
+                miss = true;
+                f()
+            })?;
 
         if miss {
             Ok(CachedStatus::NotCached(result))
@@ -1092,7 +1107,7 @@ impl ExecutionCache {
 
     /// Insert storage value into cache.
     pub fn insert_storage(&self, address: Address, key: StorageKey, value: Option<StorageValue>) {
-        self.0.storage_cache.insert((address, key), value.unwrap_or_default());
+        self.0.storage_cache.insert(storage_cache_key(address, key), value.unwrap_or_default());
     }
 
     /// Insert code into cache.
@@ -1432,7 +1447,7 @@ mod tests {
         // Verify caches are populated
         assert!(caches.0.account_cache.get(&addr1).is_some());
         assert!(caches.0.account_cache.get(&addr2).is_some());
-        assert!(caches.0.storage_cache.get(&(addr1, storage_key)).is_some());
+        assert!(caches.0.storage_cache.get(&storage_cache_key(addr1, storage_key)).is_some());
 
         let bundle = BundleState {
             // BundleState with a destroyed contract (had code)
@@ -1463,7 +1478,7 @@ mod tests {
         // Verify all caches were cleared
         assert!(caches.0.account_cache.get(&addr1).is_none());
         assert!(caches.0.account_cache.get(&addr2).is_none());
-        assert!(caches.0.storage_cache.get(&(addr1, storage_key)).is_none());
+        assert!(caches.0.storage_cache.get(&storage_cache_key(addr1, storage_key)).is_none());
     }
 
     #[reth_concurrency::test]
@@ -1507,7 +1522,7 @@ mod tests {
         // Verify only addr1 was removed, other data is still present
         assert!(caches.0.account_cache.get(&addr1).is_none());
         assert!(caches.0.account_cache.get(&addr2).is_some());
-        assert!(caches.0.storage_cache.get(&(addr1, storage_key)).is_some());
+        assert!(caches.0.storage_cache.get(&storage_cache_key(addr1, storage_key)).is_some());
     }
 
     #[reth_concurrency::test]
@@ -1522,7 +1537,7 @@ mod tests {
         let state_provider =
             CachedStateProvider::new_prewarm(provider.into_evm_state_provider(), caches.clone());
         assert_eq!(state_provider.storage(addr, key).unwrap(), None);
-        assert_eq!(caches.0.storage_cache.get(&(addr, key)), Some(U256::ZERO));
+        assert_eq!(caches.0.storage_cache.get(&storage_cache_key(addr, key)), Some(U256::ZERO));
         drop(state_provider);
         caches.insert_storage(other_addr, other_key, Some(U256::from(42)));
 
@@ -1549,10 +1564,13 @@ mod tests {
         };
 
         assert!(caches.insert_state(&bundle).is_ok());
-        assert_eq!(caches.0.storage_cache.get(&(addr, key)), Some(U256::from(7)));
+        assert_eq!(caches.0.storage_cache.get(&storage_cache_key(addr, key)), Some(U256::from(7)));
         let cached_account = caches.0.account_cache.get(&addr).flatten().unwrap();
         assert_eq!(cached_account.bytecode_hash, Some(current_info.code_hash));
-        assert_eq!(caches.0.storage_cache.get(&(other_addr, other_key)), Some(U256::from(42)));
+        assert_eq!(
+            caches.0.storage_cache.get(&storage_cache_key(other_addr, other_key)),
+            Some(U256::from(42))
+        );
     }
 
     #[reth_concurrency::test]
@@ -1630,6 +1648,25 @@ mod tests {
         assert_eq!(
             capacity, 16384,
             "code cache should have 16384 entries with default 4 GB budget"
+        );
+    }
+
+    #[test]
+    fn storage_cache_key_preserves_owner_and_slot() {
+        let owner = Address::repeat_byte(0x11);
+        let slot = StorageKey::repeat_byte(0x22);
+        let key = storage_cache_key(owner, slot);
+        assert_eq!(&key[..Address::len_bytes()], owner.as_slice());
+        assert_eq!(&key[Address::len_bytes()..], slot.as_slice());
+        assert_ne!(key, storage_cache_key(Address::repeat_byte(0x33), slot));
+        assert_ne!(key, storage_cache_key(owner, StorageKey::repeat_byte(0x33)));
+        assert_eq!(
+            STORAGE_CACHE_ENTRY_SIZE,
+            size_of::<fixed_cache::Bucket<(FixedBytes<STORAGE_CACHE_KEY_SIZE>, StorageValue)>>(),
+        );
+        assert_eq!(
+            STORAGE_CACHE_ENTRY_SIZE,
+            fixed_cache_entry_size::<(Address, StorageKey), StorageValue>()
         );
     }
 }
