@@ -293,8 +293,7 @@ impl<T: EvmTypes> PrewarmedTx<T> {
                     if let Some(account) = self
                         .result
                         .pending_state
-                        .account_changes()
-                        .find(|a| a.address == read.address)
+                        .account_changes_for(&read.address)
                     {
                         // Replacing metadata must not erase creation, destruction or storage-wipe
                         // flags.
