@@ -1,0 +1,11 @@
+--- a/src/interpreter/runtime.rs
++++ b/src/interpreter/runtime.rs
+@@ -109,7 +109,7 @@
+             bytecode_ref: None,
+             stack_len: 0,
+             gas: Gas::new(0),
+-            memory: Memory::new(),
++            memory: Memory::with_capacity(0),
+             result: Ok(()),
+             error: None,
+             output: 0..0,
