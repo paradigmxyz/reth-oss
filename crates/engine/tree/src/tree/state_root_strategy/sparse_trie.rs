@@ -607,6 +607,11 @@ where
             }
             SparseTrieTaskMessage::FinishedStateUpdates => {
                 let hashed_state = Arc::new(core::mem::take(&mut self.final_hashed_state));
+                tracing::trace!(
+                    target: "state_workloads",
+                    root_slots = hashed_state.storages.values().map(|s| s.storage.len()).sum::<usize>(),
+                    root_accounts = hashed_state.accounts.len(),
+                );
                 let _ = self.final_hashed_state_tx.take().unwrap().send(Arc::clone(&hashed_state));
                 self.finished_state_updates = true;
                 Some(hashed_state)
@@ -649,6 +654,11 @@ where
     )]
     #[allow(clippy::clone_on_copy)]
     fn on_hashed_state_update(&mut self, hashed_state_update: HashedPostState) {
+        tracing::trace!(
+            target: "state_workloads",
+            incoming_slots = hashed_state_update.storages.values().map(|s| s.storage.len()).sum::<usize>(),
+            incoming_accounts = hashed_state_update.accounts.len(),
+        );
         for (&address, storage) in &hashed_state_update.storages {
             if !storage.storage.is_empty() {
                 // Look up the outer map once per address instead of once per slot.
@@ -772,6 +782,10 @@ where
             if new.is_empty() {
                 continue;
             }
+            tracing::trace!(
+                target: "state_workloads",
+                queued_slot_changes = new.values().filter(|v| v.is_changed()).count(),
+            );
 
             let state = storage.entry(address).or_insert_with(|| {
                 StorageTrieState::Idle(Box::new(StorageTrieWork::new(

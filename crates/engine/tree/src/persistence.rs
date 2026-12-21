@@ -196,6 +196,17 @@ where
                 .ok_or_else(|| ProviderError::HeaderNotFound(number.into()))?;
             BlockNumHash::new(number, hash)
         };
+        if tracing::enabled!(target: "state_workloads", tracing::Level::TRACE) {
+            for block in input.state_trie_blocks() {
+                let state = block.hashed_state_ref();
+                tracing::trace!(
+                    target: "state_workloads",
+                    block = ?block.recovered_block().num_hash(),
+                    persistence_input_slots = state.storages.values().map(|s| s.len()).sum::<usize>(),
+                    persistence_input_accounts = state.accounts.len(),
+                );
+            }
+        }
         provider_rw.save_blocks(&input)?;
 
         if let Some(finalized) = pending_finalized {
