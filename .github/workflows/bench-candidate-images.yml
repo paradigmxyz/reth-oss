@@ -21,18 +21,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Compare these four changes to the same unmodified parent.
           - name: stock
-            revision: 6ab550699055d1112e01463726b609569817434f
+            revision: a8ac56cdce88dca01d70aaa85d6b7f4b4c48eac6
           - name: prewarm-batches
-            revision: 717244ad86af19d86a8bc59aca317f7ce2afb8b8
+            revision: 7fab2cd9f36f89d04dcc0570e455697ef56f3c24
           - name: proof-workers
-            revision: f94bb78d1238eac621e541feb73b5a3639f87424
+            revision: c46ab96a59f23e0c246d47805244d7ce3979bae6
           - name: proof-batches
-            revision: 2ad6b4d48aafd0d27b5e2ff1e0e61470162c5493
+            revision: 87d71974e270ceebf5fe649d16d9b195eb0a4580
           - name: proof-workers-and-batches
-            revision: ce51abdc764894e3b3ca1a5b4cf77f0f76f794c3
-          # These two diagnostic builds share a separate parent, a8ac56cdce.
+            revision: 6e12006e8c3f86d49c3a80535c34c00f5869f365
           - name: repeated-storage-writes
             revision: f43eb0f875b41584612558f7082ff5bcc98b7131
             example: repeated_storage_writes
@@ -42,6 +40,7 @@ jobs:
             example: authorization_recovery
             check: install single payload
     env:
+      BASE: a8ac56cdce88dca01d70aaa85d6b7f4b4c48eac6
       CANDIDATE: ${{ matrix.name }}
       REVISION: ${{ matrix.revision }}
       EXAMPLE: ${{ matrix.example || '' }}
@@ -57,16 +56,25 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ matrix.revision }}
+          fetch-depth: 2
           path: source
           persist-credentials: false
       - name: Build and check the image
         shell: bash
         run: |
           test "$(git -C source rev-parse HEAD)" = "$REVISION"
-          image="reth-bench:$CANDIDATE-${REVISION:0:12}"
+          if [[ "$CANDIDATE" == stock ]]; then
+            test "$REVISION" = "$BASE"
+          else
+            # A direct child or an explicit merge of the same main revision.
+            git -C source show -s --format=%P HEAD | tr ' ' '\n' | grep -Fx "$BASE"
+            git -C source diff --stat "$BASE" HEAD
+          fi
+          image="reth-bench:$CANDIDATE-${BASE:0:10}-${REVISION:0:12}"
           docker build --platform linux/amd64 --file recipe/.github/docker/bench.Dockerfile \
             --build-arg "EXAMPLE=$EXAMPLE" --build-arg "VERGEN_GIT_SHA=$REVISION" --tag "$image" \
-            --label "org.opencontainers.image.revision=$REVISION" source
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label "reth.bench.base=$BASE" source
           mkdir output
           docker run --rm "$image" --version | tee output/version.txt
           grep -Fq "${REVISION:0:7}" output/version.txt
@@ -86,6 +94,7 @@ jobs:
           docker image inspect "$IMAGE" --format '{{.Id}}' > image-id.txt
           {
             echo "Image: $IMAGE"
+            echo "Reth base: $BASE"
             echo "Source: $REVISION"
             echo "Platform: linux/amd64, x86-64-v3"
             echo "sha256sum -c SHA256SUMS"
