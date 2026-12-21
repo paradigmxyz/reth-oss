@@ -551,7 +551,10 @@ fn node_id(authdata: &[u8]) -> NodeId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::message::{tests::arb_message, RequestId};
+    use crate::wire::message::{
+        tests::{arb_message, with_decoded_records},
+        RequestId,
+    };
     use alloy_primitives::hex;
     use proptest::prelude::*;
     use reth_discv4::proto::{Message as Discv4Message, NodeEndpoint, Ping as Discv4Ping};
@@ -647,12 +650,12 @@ mod tests {
         )
     }
 
-    /// Decrypts and decodes the message of a packet.
+    /// Decrypts and decodes the message of a packet, with the records of NODES decoded.
     fn open<'a>(packet: Packet<'a>, session: &Session) -> Message<'a> {
         let plaintext = session
             .decrypt_in_place(&packet.nonce, packet.authenticated_data, packet.ciphertext)
             .unwrap();
-        Message::decode(plaintext).unwrap()
+        with_decoded_records(Message::decode(plaintext).unwrap())
     }
 
     #[test]
@@ -1112,7 +1115,8 @@ mod tests {
         Session::from_keys(&[3; 16], &[3; 16])
     }
 
-    /// Decodes a datagram addressed to the second node of [`SESSION_KEYS`] as far as it goes.
+    /// Decodes a datagram addressed to the second node of [`SESSION_KEYS`] as far as it goes, the
+    /// records of NODES included.
     fn decode_fully(mut datagram: Vec<u8>) {
         let mask = &SESSION_KEYS.1.mask;
         if let Ok(packet) = decode_packet(mask, &mut datagram) &&
@@ -1122,7 +1126,7 @@ mod tests {
                 packet.ciphertext,
             )
         {
-            let _ = Message::decode(plaintext);
+            let _ = Message::decode(plaintext).map(with_decoded_records);
         }
     }
 
