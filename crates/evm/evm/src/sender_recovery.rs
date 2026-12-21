@@ -58,7 +58,11 @@ impl SenderRecoveryCache {
     ) -> Result<Address, RecoveryError> {
         self.cache.get_or_try_insert_with_ref(
             transaction.tx_hash(),
-            |_| recover(transaction),
+            |_| {
+                #[cfg(feature = "std")]
+                tracing::trace!(target: "state_workloads", sender_cache_miss = 1);
+                recover(transaction)
+            },
             |hash| *hash,
         )
     }

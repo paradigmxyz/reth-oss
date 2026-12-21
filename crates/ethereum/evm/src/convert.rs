@@ -148,6 +148,12 @@ impl ExecutableRecoveredTx {
 /// Recovers EIP-7702 authorizations, using parallel recovery for large lists.
 pub fn recover_authorizations(tx: alloy_consensus::TxEip7702) -> evm2::ethereum::LazyTxEip7702 {
     #[cfg(feature = "std")]
+    tracing::trace!(
+        target: "state_workloads",
+        conversion_authorities = tx.authorization_list.len(),
+        parallel = tx.authorization_list.len() >= PARALLEL_AUTHORIZATION_THRESHOLD,
+    );
+    #[cfg(feature = "std")]
     if tx.authorization_list.len() >= PARALLEL_AUTHORIZATION_THRESHOLD {
         use reth_concurrency::sync::rayon::prelude::*;
 

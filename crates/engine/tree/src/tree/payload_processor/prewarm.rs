@@ -345,6 +345,12 @@ where
                 let start = Instant::now();
 
                 let (tx_env, tx) = tx.into_parts();
+                trace!(
+                    target: "state_workloads",
+                    prewarm_index = index,
+                    seeded = seeded.is_some(),
+                    hash = %tx.tx().tx_hash(),
+                );
                 let send_hints = |state: &evm2::evm::PendingState| {
                     if index > 0 &&
                         let Some(state_root_hint_stream) = state_root_hint_stream

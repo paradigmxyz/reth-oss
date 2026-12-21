@@ -839,6 +839,7 @@ fn nonzero_storage_value(value: StorageValue) -> Option<StorageValue> {
 
 impl<S: EvmStateProvider> EvmStateProvider for CachedStateProvider<S> {
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
+        tracing::trace!(target: "state_workloads", account_lookup = %address);
         if let Some(snapshot) = &self.txpool_snapshot {
             if let Some(account) = snapshot.account(address) {
                 self.record_txpool_account_hit();

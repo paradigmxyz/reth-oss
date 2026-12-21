@@ -915,7 +915,10 @@ where
             auths
                 .iter()
                 .filter(|auth| auth.chain_id().is_zero() || auth.chain_id() == &chain_id)
-                .flat_map(|auth| auth.recover_authority())
+                .flat_map(|auth| {
+                    tracing::trace!(target: "state_workloads", pool_authority_attempts = 1);
+                    auth.recover_authority()
+                })
                 .collect()
         })
     }
