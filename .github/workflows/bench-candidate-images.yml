@@ -1,0 +1,105 @@
+name: Benchmark Docker images
+
+on:
+  push:
+    branches: [ci/bench-candidate-images]
+    paths:
+      - .github/workflows/bench-candidate-images.yml
+      - .github/docker/bench.Dockerfile
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    if: github.repository == 'paradigmxyz/reth-oss'
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Compare these four changes to the same unmodified parent.
+          - name: stock
+            revision: 6ab550699055d1112e01463726b609569817434f
+          - name: prewarm-batches
+            revision: 717244ad86af19d86a8bc59aca317f7ce2afb8b8
+          - name: proof-workers
+            revision: f94bb78d1238eac621e541feb73b5a3639f87424
+          - name: proof-batches
+            revision: 2ad6b4d48aafd0d27b5e2ff1e0e61470162c5493
+          - name: proof-workers-and-batches
+            revision: ce51abdc764894e3b3ca1a5b4cf77f0f76f794c3
+          # These two diagnostic builds share a separate parent, a8ac56cdce.
+          - name: repeated-storage-writes
+            revision: f43eb0f875b41584612558f7082ff5bcc98b7131
+            example: repeated_storage_writes
+            check: 300 within restore
+          - name: authorization-recovery
+            revision: 08e082a1544a9859c02586d4ce076f2adcd2e74a
+            example: authorization_recovery
+            check: install single payload
+    env:
+      CANDIDATE: ${{ matrix.name }}
+      REVISION: ${{ matrix.revision }}
+      EXAMPLE: ${{ matrix.example || '' }}
+      CHECK_ARGS: ${{ matrix.check || '' }}
+    steps:
+      - name: Check out the build recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: recipe
+          sparse-checkout: .github/docker
+          persist-credentials: false
+      - name: Check out the pinned source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.revision }}
+          path: source
+          persist-credentials: false
+      - name: Build and check the image
+        shell: bash
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$REVISION"
+          image="reth-bench:$CANDIDATE-${REVISION:0:12}"
+          docker build --platform linux/amd64 --file recipe/.github/docker/bench.Dockerfile \
+            --build-arg "EXAMPLE=$EXAMPLE" --build-arg "VERGEN_GIT_SHA=$REVISION" --tag "$image" \
+            --label "org.opencontainers.image.revision=$REVISION" source
+          mkdir output
+          docker run --rm "$image" --version | tee output/version.txt
+          grep -Fq "${REVISION:0:7}" output/version.txt
+          if [[ -n "$EXAMPLE" ]]; then
+            read -r -a args <<< "$CHECK_ARGS"
+            docker run --rm --entrypoint "/usr/local/bin/$EXAMPLE" "$image" check "${args[@]}" \
+              | tee output/check.json
+          fi
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Save a loadable Docker archive
+        working-directory: output
+        shell: bash
+        run: |
+          archive="$CANDIDATE-${REVISION:0:12}.tar.gz"
+          docker save "$IMAGE" | gzip -1 > "$archive"
+          sha256sum "$archive" > SHA256SUMS
+          docker image inspect "$IMAGE" --format '{{.Id}}' > image-id.txt
+          {
+            echo "Image: $IMAGE"
+            echo "Source: $REVISION"
+            echo "Platform: linux/amd64, x86-64-v3"
+            echo "sha256sum -c SHA256SUMS"
+            echo "docker load -i $archive"
+            echo "docker run --rm $IMAGE --version"
+            if [[ -n "$EXAMPLE" ]]; then
+              echo "docker run --rm --entrypoint /usr/local/bin/$EXAMPLE $IMAGE check $CHECK_ARGS"
+            fi
+          } | tee LOAD.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain the image and checks
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reth-${{ matrix.name }}-${{ matrix.revision }}-amd64
+          path: output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
